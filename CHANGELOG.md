@@ -4,13 +4,17 @@
 
 - Add versioned JSON `save`/`load` for nine regression families and their fitted
   preprocessing. Loaded models predict and can be saved again without training data.
-- Reject unsupported XGBoost persistence before replacing existing artifacts.
+- Validate raw input column counts before prediction for both trained and loaded
+  supervised models. Save the expected count in the artifact.
+- Explain how to exclude XGBoost when training a model for export. An unsupported
+  save returns an error before replacing an existing artifact.
 - Save atomically and default new Unix artifacts to owner-only permissions.
 - Preserve floating-point category values exactly across JSON decoding.
 - Persist SVR support vectors, kernels, coefficients, bias, and input width,
   including valid constant models with no support vectors.
 - Retain 0.3.1 retraining behavior and add round trips across kernels, KNN
   distance/search settings, preprocessing variants, and f32/f64 models.
+- Add a runnable persistence API example and a version-1 compatibility fixture.
 
 ## 0.3.1
 

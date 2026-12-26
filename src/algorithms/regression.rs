@@ -1479,7 +1479,8 @@ where
     fn persistence_error(&self) -> Option<String> {
         match self {
             Self::XGBoostRegressor(_) => Some(
-                "SmartCore 0.4.2 does not expose serializable XGBoost inference state".to_string(),
+                "SmartCore 0.4.2 does not expose serializable XGBoost inference state. +                 Train with `.skip(RegressionAlgorithm::default_xgboost_regressor())` +                 to select a regressor that can be saved."
+                    .to_string(),
             ),
             Self::SupportVectorRegressor(None) => {
                 Some("support vector regressor has no trained state".to_string())

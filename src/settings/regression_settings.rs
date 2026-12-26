@@ -121,7 +121,26 @@ where
         }
     }
 
-    /// Specify algorithms that shouldn't be included in comparison
+    /// Exclude an algorithm from the training comparison.
+    ///
+    /// Repeated calls accumulate exclusions. Use [`Self::only`] to replace the
+    /// selection with a single algorithm.
+    ///
+    /// # Examples
+    ///
+    /// Exclude `XGBoost` when training a regressor for persistence.
+    ///
+    /// ```
+    /// use automl::{DenseMatrix, RegressionAlgorithm, RegressionSettings};
+    /// # use automl::model::supervised::Algorithm;
+    ///
+    /// type Settings = RegressionSettings<f64, f64, DenseMatrix<f64>, Vec<f64>>;
+    /// let settings = Settings::default().skip(RegressionAlgorithm::default_xgboost_regressor());
+    /// # assert!(
+    /// #     !RegressionAlgorithm::all_algorithms(&settings)
+    /// #         .contains(&RegressionAlgorithm::default_xgboost_regressor())
+    /// # );
+    /// ```
     #[must_use]
     pub fn skip(
         mut self,

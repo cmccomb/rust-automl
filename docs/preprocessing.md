@@ -32,6 +32,11 @@ Pipelines preserve the order of steps. Stateful steps such as PCA, SVD, or
 standardization automatically fit during training and reuse the same fitted
 state when you call `predict`.
 
+`automl` fits preprocessing on the full training matrix before splitting it into
+cross-validation folds. Held-out rows therefore influence fitted transformations
+such as scalers, imputers, and PCA. For a separate estimate of generalization,
+reserve test rows before calling `train` and use `predict` to evaluate those rows.
+
 ### Supported preprocessing steps
 
 The pipeline is intentionally modular so you can mix and match steps to
