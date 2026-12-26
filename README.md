@@ -10,7 +10,7 @@ Train, compare, and predict with machine-learning models in Rust, using
 ## Install
 
 ```toml
-automl = "0.3.2"
+automl = "0.4.0"
 ```
 
 ## Quickstart

@@ -1,5 +1,7 @@
 # Changelog
 
+## 0.4.0
+
 ## 0.3.2
 
 - Compare built-in regressors and classifiers on common cross-validation folds.
