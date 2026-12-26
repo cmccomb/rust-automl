@@ -3,8 +3,6 @@
 use std::{
     cmp::Ordering::Equal,
     fmt::{Display, Formatter},
-    fs::File,
-    io::BufReader,
     path::Path,
     time::{Duration, Instant},
 };
@@ -12,7 +10,9 @@ use std::{
 use crate::model::{
     comparison::ComparisonEntry,
     error::{ModelError, ModelResult},
-    persistence::{PersistenceError, PersistenceResult, write_atomic},
+    persistence::{
+        ArtifactHeader, PersistenceError, PersistenceResult, read_artifact, write_atomic,
+    },
     preprocessing::Preprocessor,
 };
 use crate::settings::{
@@ -37,15 +37,11 @@ use smartcore::model_selection::{BaseKFold, CrossValidationResult};
 use smartcore::numbers::{basenum::Number, floatnum::FloatNumber, realnum::RealNumber};
 
 const MODEL_FORMAT: &str = "automl-supervised-model";
-const MODEL_FORMAT_VERSION: u32 = 1;
-const SMARTCORE_MODEL_VERSION: &str = "0.4.2";
 
 #[derive(Serialize)]
 struct ModelArtifactRef<'a, A, S, P> {
-    format: &'static str,
-    version: u32,
-    crate_version: &'static str,
-    smartcore_version: &'static str,
+    #[serde(flatten)]
+    header: ArtifactHeader,
     input_columns: usize,
     settings: &'a S,
     algorithm: &'a A,
@@ -268,6 +264,39 @@ where
     /// data. Custom algorithms need shared cross-validation support to train
     /// with a preprocessing pipeline.
     pub fn train(&mut self) -> Result<(), Failed> {
+        self.train_selected(None)
+    }
+
+    /// Evaluate and fit one explicitly selected algorithm with the model's settings.
+    ///
+    /// This supports exporting a particular estimator with [`Self::save`].
+    /// Its algorithm-specific parameters must be configured in the settings.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use automl::{ClassificationAlgorithm, ClassificationModel, ClassificationSettings, DenseMatrix};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let features = DenseMatrix::from_2d_array(&[&[0.0], &[9.0], &[0.1], &[9.1]])?;
+    /// let labels = vec![1_u32, 2, 1, 2];
+    /// let settings = ClassificationSettings::default().with_number_of_folds(2);
+    /// let mut model = ClassificationModel::new(features, labels, settings);
+    /// model.train_with_algorithm(ClassificationAlgorithm::default_decision_tree_classifier())?;
+    /// let predictions = model.predict(DenseMatrix::from_2d_array(&[&[0.05], &[9.05]])?)?;
+    /// assert_eq!(predictions, vec![1, 2]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Failed`] for the same data, preprocessing, and fitting errors as [`Self::train`].
+    pub fn train_with_algorithm(&mut self, algorithm: A) -> Result<(), Failed> {
+        self.train_selected(Some(algorithm))
+    }
+
+    fn train_selected(&mut self, algorithm: Option<A>) -> Result<(), Failed> {
         if !self.has_training_data {
             return Err(Failed::fit(
                 "a loaded model is inference-only and does not contain training data",
@@ -289,14 +318,16 @@ where
                 ),
             ));
         }
-        let algorithms = <A>::all_algorithms(&self.settings);
+        let algorithms = algorithm.map_or_else(
+            || A::all_algorithms(&self.settings),
+            |candidate| vec![candidate],
+        );
         if algorithms.is_empty() {
             return Err(Failed::because(
                 FailedError::ParametersError,
                 "no algorithms are selected for training",
             ));
         }
-
         // Build the complete next run before replacing any fitted state.
         let mut preprocessor = Preprocessor::new();
         let metric = A::cross_validation_metric(&self.settings)
@@ -489,10 +520,7 @@ where
         }
 
         let artifact = ModelArtifactRef {
-            format: MODEL_FORMAT,
-            version: MODEL_FORMAT_VERSION,
-            crate_version: env!("CARGO_PKG_VERSION"),
-            smartcore_version: SMARTCORE_MODEL_VERSION,
+            header: ArtifactHeader::new(MODEL_FORMAT),
             input_columns: self.input_columns,
             settings: &self.settings,
             algorithm,
@@ -521,62 +549,7 @@ where
         S: DeserializeOwned,
         Preprocessor<A::Input, InputArray>: DeserializeOwned,
     {
-        let path = path.as_ref();
-        let file = File::open(path).map_err(|err| PersistenceError::Io {
-            operation: "open model artifact",
-            path: path.to_path_buf(),
-            message: err.to_string(),
-        })?;
-        let encoded_value: serde_json::Value = serde_json::from_reader(BufReader::new(file))
-            .map_err(|err| {
-                if err.is_io() {
-                    PersistenceError::Io {
-                        operation: "read model artifact",
-                        path: path.to_path_buf(),
-                        message: err.to_string(),
-                    }
-                } else {
-                    PersistenceError::Decode(err.to_string())
-                }
-            })?;
-        let format = encoded_value
-            .get("format")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                PersistenceError::InvalidFormat("artifact is missing a format tag".to_string())
-            })?;
-        if format != MODEL_FORMAT {
-            return Err(PersistenceError::InvalidFormat(format!(
-                "expected {MODEL_FORMAT:?}, found {format:?}"
-            )));
-        }
-        let version = encoded_value
-            .get("version")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|version| u32::try_from(version).ok())
-            .ok_or_else(|| {
-                PersistenceError::InvalidFormat("artifact has no valid format version".to_string())
-            })?;
-        if version != MODEL_FORMAT_VERSION {
-            return Err(PersistenceError::UnsupportedVersion {
-                supported: MODEL_FORMAT_VERSION,
-                found: version,
-            });
-        }
-        let smartcore_version = encoded_value
-            .get("smartcore_version")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                PersistenceError::InvalidFormat(
-                    "artifact is missing a SmartCore model version".to_string(),
-                )
-            })?;
-        if smartcore_version != SMARTCORE_MODEL_VERSION {
-            return Err(PersistenceError::InvalidFormat(format!(
-                "expected SmartCore model version {SMARTCORE_MODEL_VERSION}, found {smartcore_version}"
-            )));
-        }
-
+        let encoded_value = read_artifact(path.as_ref(), MODEL_FORMAT)?;
         let algorithm_value = encoded_value.get("algorithm").ok_or_else(|| {
             PersistenceError::InvalidFormat("artifact is missing algorithm state".to_string())
         })?;

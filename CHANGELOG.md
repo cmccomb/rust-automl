@@ -2,6 +2,18 @@
 
 ## 0.4.0
 
+- Save and reload all 22 built-in estimators, including XGBoost, every
+  classifier, and the full fitted clustering comparison.
+- Preserve clustering assignments in training row order with
+  `ClusteringModel::training_assignments`. Restored comparisons can evaluate
+  those assignments and retain previously computed metrics.
+- Add `SupervisedModel::train_with_algorithm` to fit and export a chosen
+  estimator with the configured preprocessing and training options.
+- Store fitted pairwise support vector classifiers with a deterministic
+  voting tie break. Preserve non-finite naive Bayes log probabilities.
+- Write artifact format 2 with SmartCore 0.4.10. Use AutoML 0.3.2 to read
+  existing format-1 artifacts.
+
 ## 0.3.2
 
 - Compare built-in regressors and classifiers on common cross-validation folds.

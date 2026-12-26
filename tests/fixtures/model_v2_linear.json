@@ -1,0 +1,144 @@
+{
+  "format": "automl-supervised-model",
+  "version": 2,
+  "crate_version": "0.4.0",
+  "smartcore_version": "0.4.10",
+  "input_columns": 2,
+  "settings": {
+    "supervised": {
+      "sort_by": "RSquared",
+      "number_of_folds": 2,
+      "shuffle": false,
+      "verbose": false,
+      "final_model_approach": "Best",
+      "preprocessing": {
+        "steps": [
+          {
+            "Standardize": {
+              "with_mean": true,
+              "with_std": true
+            }
+          }
+        ]
+      }
+    },
+    "skiplist": [
+      "ridge_regressor",
+      "lasso_regressor",
+      "elastic_net_regressor",
+      "random_forest_regressor",
+      "decision_tree_regressor",
+      "extra_trees_regressor",
+      "knn_regressor",
+      "support_vector_regressor",
+      "xgboost_regressor"
+    ],
+    "linear_settings": {
+      "solver": "SVD"
+    },
+    "lasso_settings": {
+      "alpha": 1.0,
+      "normalize": true,
+      "tol": 0.0001,
+      "max_iter": 1000,
+      "fit_intercept": true
+    },
+    "ridge_settings": {
+      "solver": "Cholesky",
+      "alpha": 1.0,
+      "normalize": true
+    },
+    "elastic_net_settings": {
+      "alpha": 1.0,
+      "l1_ratio": 0.5,
+      "normalize": true,
+      "tol": 0.0001,
+      "max_iter": 1000
+    },
+    "decision_tree_regressor_settings": {
+      "max_depth": null,
+      "min_samples_leaf": 1,
+      "min_samples_split": 2,
+      "seed": null
+    },
+    "random_forest_regressor_settings": {
+      "max_depth": null,
+      "min_samples_leaf": 1,
+      "min_samples_split": 2,
+      "n_trees": 10,
+      "m": null,
+      "keep_samples": false,
+      "seed": 0
+    },
+    "extra_trees_settings": {
+      "max_depth": null,
+      "min_samples_leaf": 1,
+      "min_samples_split": 2,
+      "n_trees": 10,
+      "m": null,
+      "keep_samples": false,
+      "seed": 0
+    },
+    "knn_regressor_settings": {
+      "k": 3,
+      "weight": "Uniform",
+      "algorithm": "CoverTree",
+      "distance": "Euclidean"
+    },
+    "svr_settings": {
+      "eps": 0.1,
+      "c": 1.0,
+      "tol": 0.001,
+      "kernel": "Linear"
+    },
+    "xgboost_settings": {
+      "n_estimators": 100,
+      "max_depth": 6,
+      "learning_rate": 0.3,
+      "min_child_weight": 1,
+      "lambda": 1.0,
+      "gamma": 0.0,
+      "base_score": 0.5,
+      "subsample": 1.0,
+      "seed": 0,
+      "objective": "MeanSquaredError"
+    }
+  },
+  "algorithm": {
+    "algorithm": "linear",
+    "model": {
+      "coefficients": {
+        "ncols": 1,
+        "nrows": 2,
+        "values": [
+          4.898979485566354,
+          -3.58568582800318
+        ],
+        "column_major": false
+      },
+      "intercept": 3.4999999999999996,
+      "_phantom_ty": null,
+      "_phantom_y": null
+    }
+  },
+  "preprocessor": {
+    "trained_steps": [
+      {
+        "Standardize": {
+          "params": {
+            "with_mean": true,
+            "with_std": true
+          },
+          "means": [
+            3.5,
+            1.5
+          ],
+          "stds": [
+            2.449489742783178,
+            1.1952286093343936
+          ]
+        }
+      }
+    ]
+  }
+}

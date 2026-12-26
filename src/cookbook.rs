@@ -28,6 +28,7 @@
 //! Impute and standardize the bundled diabetes dataset, compare regressors, and
 //! save and reload the selected estimator with its fitted preprocessing. For a
 //! smaller runnable round trip, see [`SupervisedModel::save`](crate::SupervisedModel::save).
+//! See [`ClusteringModel::save`](crate::ClusteringModel::save) for preserving cluster assignments.
 //! ```rust,ignore
 #![doc = include_str!("../examples/diabetes_regression.rs")]
 //! ```

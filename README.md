@@ -70,21 +70,15 @@ and [`load_labeled_csv`](https://docs.rs/automl/latest/automl/utils/fn.load_labe
 
 [API documentation](https://docs.rs/automl) · [Changelog](CHANGELOG.md)
 
-## Save and reload a regressor
+## Save and reload a model
 
-After training, call `model.save("model.json")`. Load it with
-`RegressionModel::<f64, f64, DenseMatrix<f64>, Vec<f64>>::load("model.json")`
-to predict without refitting. Pass the same number of raw feature columns in
-the same order as during training.
+Call `save("model.json")` on a fitted regression, classification, or clustering
+model. Call `load("model.json")` on the same model type with the same numeric
+and container types. Use raw feature columns in the original training order.
 
-The default regression settings include `XGBoost`, which `SmartCore` 0.4.2 cannot
-serialize. To train for export, add
-`.skip(RegressionAlgorithm::default_xgboost_regressor())` to your settings.
-The [diabetes example](examples/diabetes_regression.rs) demonstrates the full
-workflow with fitted preprocessing.
-
-Artifacts include the selected estimator, fitted preprocessing, and expected
-input column count. Loaded models are inference-only and can be saved again.
-Artifacts can contain training-derived data, including KNN examples and SVR
-support vectors. Load files from trusted sources.
-See [persistence details](docs/persistence.md).
+Supervised artifacts include the selected estimator and fitted preprocessing.
+Clustering artifacts include every fitted algorithm and the original cluster
+assignments. All built-in estimators support save and load, including
+`XGBoost` and support vector classifiers. The
+[diabetes example](examples/diabetes_regression.rs) shows the regression round trip.
+See the [persistence guide](docs/persistence.md) for model behavior and file compatibility.

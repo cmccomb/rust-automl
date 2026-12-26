@@ -14,7 +14,8 @@ categories = ["algorithms", "mathematics", "science"]
 
 [dependencies]
 atomic-write-file = "=0.3.1"
-smartcore = { version = "=0.4.2", features = ["serde"] }
+ciborium = "0.2.2"
+smartcore = { version = "=0.4.10", features = ["serde"] }
 serde = { version = "=1.0.220", features = ["derive"] }
 itertools = "=0.14.0"
 comfy-table = "=7.2.0"
