@@ -44,6 +44,7 @@ struct ModelArtifactRef<'a, A, S, P> {
     version: u32,
     crate_version: &'static str,
     smartcore_version: &'static str,
+    input_columns: usize,
     settings: &'a S,
     algorithm: &'a A,
     preprocessor: &'a P,
@@ -51,6 +52,7 @@ struct ModelArtifactRef<'a, A, S, P> {
 
 #[derive(Deserialize)]
 struct ModelArtifact<A, S, P> {
+    input_columns: usize,
     settings: S,
     algorithm: A,
     preprocessor: P,
@@ -161,6 +163,8 @@ where
 {
     /// Settings for the model.
     pub settings: S,
+    /// Number of feature columns expected before preprocessing.
+    input_columns: usize,
     /// Original training features used to recompute preprocessing steps.
     x_train_raw: InputArray,
     /// Preprocessed training features fed to algorithms.
@@ -194,9 +198,11 @@ where
 {
     /// Create a new supervised model.
     pub fn new(x: InputArray, y: OutputArray, settings: S) -> Self {
+        let input_columns = x.shape().1;
         let x_train_raw = x.clone();
         Self {
             settings,
+            input_columns,
             x_train_raw,
             x_train: x,
             y_train: y,
@@ -214,6 +220,10 @@ where
     /// state. If training fails, the last successful model and its scores remain
     /// available; an initially untrained model remains untrained. Changes to
     /// [`Self::settings`] are not rolled back.
+    ///
+    /// Preprocessing is fitted on the full training matrix before
+    /// cross-validation. Reserve a separate test set before training to
+    /// evaluate a model with fitted preprocessing on unseen data.
     ///
     /// # Errors
     ///
@@ -262,25 +272,33 @@ where
         Ok(())
     }
 
-    /// Predict using the best-performing model.
+    /// Predict using the selected estimator and its fitted preprocessing.
+    ///
+    /// Pass raw features with the same column count and order used for training.
+    /// The same input contract applies after loading a saved model.
     ///
     /// # Errors
     ///
-    /// Returns [`ModelError::NotTrained`] if no training run has succeeded or no
-    /// final model is requested, or [`ModelError::Inference`] if inference fails.
+    /// Returns [`ModelError::NotTrained`] if no final model is available, or
+    /// [`ModelError::Inference`] if the column count differs or preprocessing or
+    /// prediction fails.
     pub fn predict(&self, x: InputArray) -> ModelResult<OutputArray> {
-        let x = self.preprocessor.preprocess(x)?;
-
-        match self.settings.supervised().final_model_approach {
-            FinalAlgorithm::None => Err(ModelError::NotTrained),
-            FinalAlgorithm::Best => self
-                .inference_algorithm()?
-                .predict(&x)
-                .map_err(|e| ModelError::Inference(e.to_string())),
+        let algorithm = self.inference_algorithm()?;
+        let actual = x.shape().1;
+        let expected = self.input_columns;
+        if actual != expected {
+            return Err(ModelError::Inference(format!(
+                "expected {expected} feature columns, received {actual}"
+            )));
         }
+        let x = self.preprocessor.preprocess(x)?;
+        algorithm
+            .predict(&x)
+            .map_err(|e| ModelError::Inference(e.to_string()))
     }
 
-    /// Save the trained inference model and fitted preprocessing state as JSON.
+    /// Save the selected estimator, fitted preprocessing, and input column count
+    /// as a versioned JSON artifact.
     ///
     /// The artifact omits this model wrapper's separate training buffers and
     /// cross-validation leaderboard. It still stores all inference state owned
@@ -291,6 +309,41 @@ where
     /// inference and be saved again, but cannot be retrained. Writes use an
     /// atomic same-directory replacement. On Unix, new artifacts default to
     /// mode `0600` and overwrites retain the destination's existing mode.
+    ///
+    /// # Examples
+    ///
+    /// Save a trained regressor and use [`Self::load`] to restore its predictions.
+    ///
+    /// ```
+    /// use std::{error::Error, path::Path};
+    /// use automl::{DenseMatrix, RegressionAlgorithm, RegressionModel, RegressionSettings};
+    ///
+    /// fn train_and_reload(path: &Path) -> Result<(), Box<dyn Error>> {
+    ///     type Regressor = RegressionModel<f64, f64, DenseMatrix<f64>, Vec<f64>>;
+    ///     let features = DenseMatrix::from_2d_array(&[&[0.0], &[1.0], &[2.0], &[3.0]])?;
+    ///     let targets = vec![1.0, 3.0, 5.0, 7.0];
+    ///     let settings = RegressionSettings::default()
+    ///         .with_number_of_folds(2)
+    ///         .only(&RegressionAlgorithm::default_linear());
+    ///     let mut model = Regressor::new(features, targets, settings);
+    ///     model.train()?;
+    ///
+    ///     model.save(path)?;
+    ///     let loaded = Regressor::load(path)?;
+    ///     let input = DenseMatrix::from_2d_array(&[&[4.0]])?;
+    ///     assert_eq!(loaded.predict(input.clone())?, model.predict(input)?);
+    ///     Ok(())
+    /// }
+    /// # fn main() -> Result<(), Box<dyn Error>> {
+    /// #     let directory = std::env::temp_dir().join(format!("automl-doctest-{}", std::process::id()));
+    /// #     std::fs::create_dir(&directory)?;
+    /// #     let path = directory.join("model.json");
+    /// #     let result = train_and_reload(&path);
+    /// #     let _ = std::fs::remove_file(&path);
+    /// #     std::fs::remove_dir(&directory)?;
+    /// #     result
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
@@ -317,6 +370,7 @@ where
             version: MODEL_FORMAT_VERSION,
             crate_version: env!("CARGO_PKG_VERSION"),
             smartcore_version: SMARTCORE_MODEL_VERSION,
+            input_columns: self.input_columns,
             settings: &self.settings,
             algorithm,
             preprocessor: &self.preprocessor,
@@ -327,18 +381,16 @@ where
 
     /// Load a versioned JSON model artifact for inference.
     ///
-    /// Loaded models omit the wrapper's separate training buffers and
-    /// cross-validation results, but fitted estimator state can retain examples
-    /// required for inference. Use [`Self::predict`] for inference; construct a
-    /// new model to train again. The format and common required fitted fields
-    /// are validated, but artifacts are not safe for untrusted or adversarial
-    /// input. Only load files from a trusted source.
+    /// Use the same numeric and container types as the saved model. Pass raw
+    /// features in training column order to [`Self::predict`]. A loaded model
+    /// can be saved again with [`Self::save`], whose example shows the round trip.
+    /// Construct a new model to train again. Only load files from a trusted source.
     ///
     /// # Errors
     ///
     /// Returns a persistence error when the file cannot be read or decoded,
-    /// [`PersistenceError::InvalidFormat`] for a different artifact type, or
-    /// [`PersistenceError::UnsupportedVersion`] for an incompatible version.
+    /// [`PersistenceError::InvalidFormat`] for incompatible metadata or fitted state,
+    /// or [`PersistenceError::UnsupportedVersion`] for an incompatible artifact version.
     pub fn load<P>(path: P) -> PersistenceResult<Self>
     where
         P: AsRef<Path>,
@@ -419,6 +471,7 @@ where
         let empty_features = InputArray::zeros(0, 0);
         Ok(Self {
             settings: artifact.settings,
+            input_columns: artifact.input_columns,
             x_train_raw: empty_features.clone(),
             x_train: empty_features,
             y_train: OutputArray::zeros(0),

@@ -11,7 +11,7 @@ use automl::settings::{
     PreprocessingStep, RegressionSettings, SVRParameters, ScaleParams, ScaleStrategy,
     StandardizeParams, XGRegressorParameters,
 };
-use automl::{DenseMatrix, PersistenceError, RegressionModel};
+use automl::{DenseMatrix, ModelError, PersistenceError, RegressionModel};
 use regression_data::regression_testing_data;
 
 type Algorithm = RegressionAlgorithm<f64, f64, DenseMatrix<f64>, Vec<f64>>;
@@ -112,6 +112,40 @@ fn round_trip_settings(settings: Settings) {
         &expected,
         &Model::load(&artifact.0).unwrap().predict(features).unwrap(),
     );
+}
+
+#[test]
+fn trained_and_loaded_models_validate_raw_input_columns() {
+    let (features, targets) = small_data();
+    let settings = Settings::default()
+        .with_number_of_folds(3)
+        .only(&Algorithm::default_decision_tree())
+        .add_step(PreprocessingStep::AddInteractions);
+    let mut model = Model::new(features.clone(), targets, settings);
+    model.train().unwrap();
+    let artifact = TempModelFile::new("input-columns");
+    model.save(&artifact.0).unwrap();
+    let loaded = Model::load(&artifact.0).unwrap();
+
+    let expected = model.predict(features.clone()).unwrap();
+    assert_predictions_match(&expected, &loaded.predict(features).unwrap());
+    for row in [&[0.5, 0.25][..], &[0.5, 0.25, 1.0, 0.125][..]] {
+        let input = DenseMatrix::from_2d_array(&[row]).unwrap();
+        let error = ModelError::Inference(format!(
+            "expected 3 feature columns, received {}",
+            row.len()
+        ));
+        assert_eq!(model.predict(input.clone()), Err(error.clone()));
+        assert_eq!(loaded.predict(input), Err(error));
+    }
+}
+
+#[test]
+fn loads_version_one_artifact_with_fitted_standardization() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/model_v1_linear.json");
+    let model = Model::load(fixture).unwrap();
+    let input = DenseMatrix::from_2d_array(&[&[4.0, 2.0], &[2.0, 1.0]]).unwrap();
+    assert_predictions_match(&[3.0, 2.0], &model.predict(input).unwrap());
 }
 
 #[test]
@@ -506,6 +540,11 @@ fn save_rejects_untrained_and_xgboost_models_explicitly() {
     let error = xgboost.save(&artifact.0).unwrap_err();
     assert!(matches!(error, PersistenceError::UnsupportedAlgorithm(_)));
     assert!(error.to_string().contains("XGBoost"));
+    assert!(
+        error
+            .to_string()
+            .contains(".skip(RegressionAlgorithm::default_xgboost_regressor())")
+    );
     assert_eq!(fs::read(&artifact.0).unwrap(), good_artifact);
     Model::load(&artifact.0).unwrap();
 }

@@ -25,8 +25,9 @@
 //!
 //! ## Diabetes Progression Regression
 //!
-//! Shows how to impute, standardize, and tune regression algorithms on the
-//! diabetes dataset that ships with the repository.
+//! Impute and standardize the bundled diabetes dataset, compare regressors, and
+//! save and reload the selected estimator with its fitted preprocessing. For a
+//! smaller runnable round trip, see [`SupervisedModel::save`](crate::SupervisedModel::save).
 //! ```rust,ignore
 #![doc = include_str!("../examples/diabetes_regression.rs")]
 //! ```

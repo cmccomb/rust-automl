@@ -3,6 +3,9 @@
 Train a regressor, call `model.save("model.json")`, and restore it with
 `RegressionModel::<f64, f64, DenseMatrix<f64>, Vec<f64>>::load("model.json")`.
 Use matching input/output numeric and container types when loading.
+Supply raw feature columns in training order. Trained and loaded models both
+return `ModelError::Inference` for a mismatched column count before applying
+preprocessing.
 The runnable `diabetes_regression` example demonstrates the complete workflow.
 
 ## Supported state
@@ -14,15 +17,17 @@ imputation statistics, scalers, PCA/SVD projections, and generated features.
 SVR supports linear, polynomial, RBF, and sigmoid kernels, including models
 whose prediction is only the fitted bias. XGBoost in SmartCore 0.4.2 does not
 expose the required serialized state and returns `UnsupportedAlgorithm`.
-Classification and clustering persistence are outside this release.
+To train a regressor for export, apply
+`.skip(RegressionAlgorithm::default_xgboost_regressor())` to your regression
+settings before training, as shown in the diabetes example.
 
-The artifact stores one selected estimator, fitted preprocessing, and the current
-public settings. Settings may have been edited since the last successful training;
-they are descriptive configuration, not proof of the estimator's training setup.
+The artifact stores one selected estimator, fitted preprocessing, the raw input
+column count, and the current public settings. Public settings describe the
+configuration at save time and can differ from the last successful training run.
 A failed retraining attempt preserves the prior estimator and preprocessing.
 The wrapper's training buffers, cross-validation scores, and leaderboard are
-omitted. Loaded models report `has_training_data() == false`, reject `train()`,
-and support both prediction and saving again.
+omitted. Loaded models support prediction and saving again. Construct a fresh
+model with training data to call `train()`.
 
 ## Format and handling
 
@@ -47,5 +52,8 @@ does not anonymize an artifact.
 
 `cargo test --test model_persistence` covers the nine families, f32 and f64,
 all four SVR kernels, four KNN distances and both neighbor search strategies,
-preprocessing variants, re-saving, failed retraining, malformed/version-mismatched
-artifacts, and replacement behavior. Unix permission checks are platform-specific.
+preprocessing variants, prediction column counts, re-saving, failed retraining,
+artifact validation, and replacement behavior. It also loads a checked-in version-1
+artifact with a known prediction. The fixture uses synthetic training rows with
+standardization fitted before linear regression. The `save` API example runs with
+`cargo test --doc`. Unix permission checks are platform-specific.
