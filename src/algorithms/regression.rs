@@ -873,141 +873,13 @@ where
         + 'static,
     OutputArray: MutArrayView1<OUTPUT> + Sized + Clone + Array1<OUTPUT> + 'static,
 {
-    #[allow(clippy::too_many_lines)]
     fn fit_inner(
         self,
         x: &InputArray,
         y: &OutputArray,
         settings: &RegressionSettings<INPUT, OUTPUT, InputArray, OutputArray>,
     ) -> Result<Self, Failed> {
-        Ok(match self {
-            Self::Linear(_) => {
-                Self::Linear(smartcore::linear::linear_regression::LinearRegression::fit(
-                    x,
-                    y,
-                    settings.linear_settings.clone().ok_or_else(|| {
-                        Failed::because(
-                            FailedError::ParametersError,
-                            "linear regression settings not provided",
-                        )
-                    })?,
-                )?)
-            }
-            Self::Lasso(_) => Self::Lasso(smartcore::linear::lasso::Lasso::fit(
-                x,
-                y,
-                settings.lasso_settings.clone().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "lasso regression settings not provided",
-                    )
-                })?,
-            )?),
-            Self::Ridge(_) => {
-                Self::Ridge(smartcore::linear::ridge_regression::RidgeRegression::fit(
-                    x,
-                    y,
-                    settings.ridge_settings.clone().ok_or_else(|| {
-                        Failed::because(
-                            FailedError::ParametersError,
-                            "ridge regression settings not provided",
-                        )
-                    })?,
-                )?)
-            }
-            Self::ElasticNet(_) => {
-                Self::ElasticNet(smartcore::linear::elastic_net::ElasticNet::fit(
-                    x,
-                    y,
-                    settings.elastic_net_settings.clone().ok_or_else(|| {
-                        Failed::because(
-                            FailedError::ParametersError,
-                            "elastic net regression settings not provided",
-                        )
-                    })?,
-                )?)
-            }
-            Self::RandomForestRegressor(_) => Self::RandomForestRegressor(
-                smartcore::ensemble::random_forest_regressor::RandomForestRegressor::fit(
-                    x,
-                    y,
-                    settings
-                        .random_forest_regressor_settings
-                        .clone()
-                        .ok_or_else(|| {
-                            Failed::because(
-                                FailedError::ParametersError,
-                                "random forest regressor settings not provided",
-                            )
-                        })?,
-                )?,
-            ),
-            Self::ExtraTreesRegressor(_) => Self::ExtraTreesRegressor(
-                smartcore::ensemble::extra_trees_regressor::ExtraTreesRegressor::fit(
-                    x,
-                    y,
-                    settings.extra_trees_settings.clone().ok_or_else(|| {
-                        Failed::because(
-                            FailedError::ParametersError,
-                            "extra trees regressor settings not provided",
-                        )
-                    })?,
-                )?,
-            ),
-            Self::DecisionTreeRegressor(_) => Self::DecisionTreeRegressor(
-                smartcore::tree::decision_tree_regressor::DecisionTreeRegressor::fit(
-                    x,
-                    y,
-                    settings
-                        .decision_tree_regressor_settings
-                        .clone()
-                        .ok_or_else(|| {
-                            Failed::because(
-                                FailedError::ParametersError,
-                                "decision tree regressor settings not provided",
-                            )
-                        })?,
-                )?,
-            ),
-            Self::KNNRegressor(_) => {
-                let knn_settings = settings.knn_regressor_settings.as_ref().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "KNN regressor settings not provided",
-                    )
-                })?;
-                let params = knn_settings
-                    .to_regressor_params::<INPUT>()
-                    .map_err(|e| Failed::because(FailedError::ParametersError, &e.to_string()))?;
-                Self::KNNRegressor(smartcore::neighbors::knn_regressor::KNNRegressor::fit(
-                    x, y, params,
-                )?)
-            }
-            Self::SupportVectorRegressor(_) => {
-                let svr_settings = settings.svr_settings.as_ref().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "support vector regressor settings not provided",
-                    )
-                })?;
-                let prepared = PreparedSVRParameters::<INPUT>::new(svr_settings)?;
-                let params = prepared.to_parameters();
-                let targets = convert_targets_to_input::<INPUT, OUTPUT, OutputArray>(y)?;
-                let model = OwnedSupportVectorRegressor::fit_with_parameters(x, &targets, params)?;
-                Self::SupportVectorRegressor(Some(model))
-            }
-            Self::XGBoostRegressor(_) => {
-                let params = settings.xgboost_settings.as_ref().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "xgboost regressor settings not provided",
-                    )
-                })?;
-                let sanitized = sanitize_xgboost_parameters(params)?;
-                let model = SmartcoreXGRegressor::fit(x, y, sanitized)?;
-                Self::XGBoostRegressor(Some(model))
-            }
-        })
+        self.fit_estimator(x, y, settings)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1257,6 +1129,143 @@ where
         + 'static,
     OutputArray: MutArrayView1<OUTPUT> + Sized + Clone + Array1<OUTPUT> + 'static,
 {
+    #[allow(clippy::too_many_lines)]
+    fn fit_estimator(
+        &self,
+        x: &InputArray,
+        y: &OutputArray,
+        settings: &RegressionSettings<INPUT, OUTPUT, InputArray, OutputArray>,
+    ) -> Result<Self, Failed> {
+        Ok(match self {
+            Self::Linear(_) => {
+                Self::Linear(smartcore::linear::linear_regression::LinearRegression::fit(
+                    x,
+                    y,
+                    settings.linear_settings.clone().ok_or_else(|| {
+                        Failed::because(
+                            FailedError::ParametersError,
+                            "linear regression settings not provided",
+                        )
+                    })?,
+                )?)
+            }
+            Self::Lasso(_) => Self::Lasso(smartcore::linear::lasso::Lasso::fit(
+                x,
+                y,
+                settings.lasso_settings.clone().ok_or_else(|| {
+                    Failed::because(
+                        FailedError::ParametersError,
+                        "lasso regression settings not provided",
+                    )
+                })?,
+            )?),
+            Self::Ridge(_) => {
+                Self::Ridge(smartcore::linear::ridge_regression::RidgeRegression::fit(
+                    x,
+                    y,
+                    settings.ridge_settings.clone().ok_or_else(|| {
+                        Failed::because(
+                            FailedError::ParametersError,
+                            "ridge regression settings not provided",
+                        )
+                    })?,
+                )?)
+            }
+            Self::ElasticNet(_) => {
+                Self::ElasticNet(smartcore::linear::elastic_net::ElasticNet::fit(
+                    x,
+                    y,
+                    settings.elastic_net_settings.clone().ok_or_else(|| {
+                        Failed::because(
+                            FailedError::ParametersError,
+                            "elastic net regression settings not provided",
+                        )
+                    })?,
+                )?)
+            }
+            Self::RandomForestRegressor(_) => Self::RandomForestRegressor(
+                smartcore::ensemble::random_forest_regressor::RandomForestRegressor::fit(
+                    x,
+                    y,
+                    settings
+                        .random_forest_regressor_settings
+                        .clone()
+                        .ok_or_else(|| {
+                            Failed::because(
+                                FailedError::ParametersError,
+                                "random forest regressor settings not provided",
+                            )
+                        })?,
+                )?,
+            ),
+            Self::ExtraTreesRegressor(_) => Self::ExtraTreesRegressor(
+                smartcore::ensemble::extra_trees_regressor::ExtraTreesRegressor::fit(
+                    x,
+                    y,
+                    settings.extra_trees_settings.clone().ok_or_else(|| {
+                        Failed::because(
+                            FailedError::ParametersError,
+                            "extra trees regressor settings not provided",
+                        )
+                    })?,
+                )?,
+            ),
+            Self::DecisionTreeRegressor(_) => Self::DecisionTreeRegressor(
+                smartcore::tree::decision_tree_regressor::DecisionTreeRegressor::fit(
+                    x,
+                    y,
+                    settings
+                        .decision_tree_regressor_settings
+                        .clone()
+                        .ok_or_else(|| {
+                            Failed::because(
+                                FailedError::ParametersError,
+                                "decision tree regressor settings not provided",
+                            )
+                        })?,
+                )?,
+            ),
+            Self::KNNRegressor(_) => {
+                let knn_settings = settings.knn_regressor_settings.as_ref().ok_or_else(|| {
+                    Failed::because(
+                        FailedError::ParametersError,
+                        "KNN regressor settings not provided",
+                    )
+                })?;
+                let params = knn_settings
+                    .to_regressor_params::<INPUT>()
+                    .map_err(|e| Failed::because(FailedError::ParametersError, &e.to_string()))?;
+                Self::KNNRegressor(smartcore::neighbors::knn_regressor::KNNRegressor::fit(
+                    x, y, params,
+                )?)
+            }
+            Self::SupportVectorRegressor(_) => {
+                let svr_settings = settings.svr_settings.as_ref().ok_or_else(|| {
+                    Failed::because(
+                        FailedError::ParametersError,
+                        "support vector regressor settings not provided",
+                    )
+                })?;
+                let prepared = PreparedSVRParameters::<INPUT>::new(svr_settings)?;
+                let params = prepared.to_parameters();
+                let targets = convert_targets_to_input::<INPUT, OUTPUT, OutputArray>(y)?;
+                let model = OwnedSupportVectorRegressor::fit_with_parameters(x, &targets, params)?;
+                Self::SupportVectorRegressor(Some(model))
+            }
+            Self::XGBoostRegressor(_) => {
+                let params = settings.xgboost_settings.as_ref().ok_or_else(|| {
+                    Failed::because(
+                        FailedError::ParametersError,
+                        "xgboost regressor settings not provided",
+                    )
+                })?;
+                let sanitized = sanitize_xgboost_parameters(params)?;
+                let model = SmartcoreXGRegressor::fit(x, y, sanitized)?;
+                Self::XGBoostRegressor(Some(model))
+            }
+        })
+    }
+
     /// Default linear regression algorithm
     #[must_use]
     pub fn default_linear() -> Self {
@@ -1422,6 +1431,21 @@ where
                 )
             }
         }
+    }
+
+    fn cross_validation_metric(
+        settings: &RegressionSettings<INPUT, OUTPUT, InputArray, OutputArray>,
+    ) -> Result<Option<fn(&OutputArray, &OutputArray) -> f64>, SettingsError> {
+        Self::metric(settings).map(Some)
+    }
+
+    fn fit_for_cross_validation(
+        &self,
+        x: &InputArray,
+        y: &OutputArray,
+        settings: &RegressionSettings<INPUT, OUTPUT, InputArray, OutputArray>,
+    ) -> Result<Self, Failed> {
+        self.fit_estimator(x, y, settings)
     }
 
     fn cross_validate_model(
