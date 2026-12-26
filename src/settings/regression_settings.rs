@@ -128,7 +128,7 @@ where
     ///
     /// # Examples
     ///
-    /// Exclude `XGBoost` when training a regressor for persistence.
+    /// Run the comparison with `XGBoost` excluded.
     ///
     /// ```
     /// use automl::{DenseMatrix, RegressionAlgorithm, RegressionSettings};

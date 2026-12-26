@@ -1,17 +1,18 @@
 //! Classification algorithm definitions and helpers.
 
 use std::fmt::{Display, Formatter};
-use std::mem;
 use std::time::Instant;
 
 use super::supervised_train::SupervisedTrain;
-use crate::model::{ComparisonEntry, supervised::Algorithm};
-use crate::settings::{
-    BernoulliNBParameters, ClassificationSettings, SVCParameters, SettingsError,
+use crate::model::{
+    ComparisonEntry,
+    persistence::{cbor_payload, required_field},
+    supervised::Algorithm,
 };
+use crate::settings::{BernoulliNBParameters, ClassificationSettings, SettingsError};
 use crate::utils::distance::KNNRegressorDistance;
-use crate::utils::kernels::SmartcoreKernel;
 use num_traits::Unsigned;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use smartcore::api::SupervisedEstimator;
 use smartcore::error::{Failed, FailedError};
 use smartcore::linalg::basic::arrays::{Array1, Array2, MutArrayView1, MutArrayView2};
@@ -33,7 +34,8 @@ use smartcore::naive_bayes::{
 use smartcore::numbers::basenum::Number;
 use smartcore::numbers::floatnum::FloatNumber;
 use smartcore::numbers::realnum::RealNumber;
-use smartcore::svm::svc::{MultiClassSVC, SVCParameters as SmartcoreSVCParameters};
+mod svc;
+pub use svc::OwnedSupportVectorClassifier;
 
 type DenseCategoricalNB<OUTPUT, OutputArray> =
     CategoricalNB<OUTPUT, DenseMatrix<OUTPUT>, OutputArray>;
@@ -257,190 +259,6 @@ where
     })
 }
 
-#[derive(Clone)]
-struct PreparedSVCParameters<INPUT>
-where
-    INPUT: RealNumber + FloatNumber,
-{
-    epoch: usize,
-    c: INPUT,
-    tol: INPUT,
-    kernel_template: smartcore::svm::Kernels,
-}
-
-impl<INPUT> PreparedSVCParameters<INPUT>
-where
-    INPUT: RealNumber + FloatNumber,
-{
-    fn new(settings: &SVCParameters) -> Result<(Self, Box<dyn smartcore::svm::Kernel>), Failed> {
-        let SmartcoreKernel { kernel, function } = settings.kernel.to_smartcore()?;
-        let c = convert_positive_scalar::<INPUT>(settings.c, "support vector classifier C")?;
-        let tol =
-            convert_positive_scalar::<INPUT>(settings.tol, "support vector classifier tolerance")?;
-        Ok((
-            Self {
-                epoch: settings.epoch,
-                c,
-                tol,
-                kernel_template: kernel,
-            },
-            function,
-        ))
-    }
-
-    fn boxed_params<OUTPUT, InputArray, OutputArray>(
-        &self,
-        kernel: Box<dyn smartcore::svm::Kernel>,
-    ) -> Box<SmartcoreSVCParameters<INPUT, OUTPUT, InputArray, OutputArray>>
-    where
-        OUTPUT: Number + Ord,
-        InputArray: Array2<INPUT>,
-        OutputArray: Array1<OUTPUT>,
-    {
-        let mut params = SmartcoreSVCParameters::default();
-        params.epoch = self.epoch;
-        params.c = self.c;
-        params.tol = self.tol;
-        params.kernel = Some(kernel);
-        Box::new(params)
-    }
-
-    fn boxed_params_from_template<OUTPUT, InputArray, OutputArray>(
-        &self,
-    ) -> Box<SmartcoreSVCParameters<INPUT, OUTPUT, InputArray, OutputArray>>
-    where
-        OUTPUT: Number + Ord,
-        InputArray: Array2<INPUT>,
-        OutputArray: Array1<OUTPUT>,
-    {
-        self.boxed_params::<OUTPUT, InputArray, OutputArray>(Box::new(self.kernel_template.clone()))
-    }
-}
-
-/// Support vector classifier wrapper holding owned kernel parameters.
-pub struct OwnedSupportVectorClassifier<INPUT, OUTPUT, InputArray, OutputArray>
-where
-    INPUT: RealNumber + FloatNumber + 'static,
-    OUTPUT: Number + Ord + Unsigned + 'static,
-    InputArray: MutArrayView2<INPUT>
-        + Sized
-        + Clone
-        + Array2<INPUT>
-        + QRDecomposable<INPUT>
-        + SVDDecomposable<INPUT>
-        + EVDDecomposable<INPUT>
-        + CholeskyDecomposable<INPUT>
-        + 'static,
-    OutputArray: MutArrayView1<OUTPUT> + Sized + Clone + Array1<OUTPUT> + 'static,
-{
-    /// Stored parameters ensure the kernel object outlives the trained model.
-    _parameters: Box<SmartcoreSVCParameters<INPUT, OUTPUT, InputArray, OutputArray>>,
-    model: MultiClassSVC<'static, INPUT, OUTPUT, InputArray, OutputArray>,
-}
-
-impl<INPUT, OUTPUT, InputArray, OutputArray>
-    OwnedSupportVectorClassifier<INPUT, OUTPUT, InputArray, OutputArray>
-where
-    INPUT: RealNumber + FloatNumber + 'static,
-    OUTPUT: Number + Ord + Unsigned + 'static,
-    InputArray: MutArrayView2<INPUT>
-        + Sized
-        + Clone
-        + Array2<INPUT>
-        + QRDecomposable<INPUT>
-        + SVDDecomposable<INPUT>
-        + EVDDecomposable<INPUT>
-        + CholeskyDecomposable<INPUT>
-        + 'static,
-    OutputArray: MutArrayView1<OUTPUT> + Sized + Clone + Array1<OUTPUT> + 'static,
-{
-    fn fit_with_parameters(
-        x: &InputArray,
-        y: &OutputArray,
-        params: Box<SmartcoreSVCParameters<INPUT, OUTPUT, InputArray, OutputArray>>,
-    ) -> Result<Self, Failed> {
-        let params_ref: &SmartcoreSVCParameters<INPUT, OUTPUT, InputArray, OutputArray> =
-            params.as_ref();
-        let model = MultiClassSVC::fit(x, y, params_ref)?;
-        let model = unsafe {
-            mem::transmute::<
-                MultiClassSVC<'_, INPUT, OUTPUT, InputArray, OutputArray>,
-                MultiClassSVC<'static, INPUT, OUTPUT, InputArray, OutputArray>,
-            >(model)
-        };
-        Ok(Self {
-            _parameters: params,
-            model,
-        })
-    }
-
-    fn predict_vec(&self, x: &InputArray) -> Result<Vec<OUTPUT>, Failed> {
-        let raw_predictions = self.model.predict(x)?;
-        raw_predictions
-            .into_iter()
-            .map(convert_svc_prediction::<INPUT, OUTPUT>)
-            .collect()
-    }
-
-    fn predict_array(&self, x: &InputArray) -> Result<OutputArray, Failed> {
-        let values = self.predict_vec(x)?;
-        Ok(<OutputArray as Array1<OUTPUT>>::from_vec_slice(&values))
-    }
-}
-
-fn convert_positive_scalar<INPUT>(value: f32, name: &str) -> Result<INPUT, Failed>
-where
-    INPUT: RealNumber + FloatNumber,
-{
-    let as_f64 = f64::from(value);
-    if !as_f64.is_finite() {
-        return Err(Failed::because(
-            FailedError::ParametersError,
-            &format!("{name} must be finite"),
-        ));
-    }
-    if as_f64 <= 0.0 {
-        return Err(Failed::because(
-            FailedError::ParametersError,
-            &format!("{name} must be positive"),
-        ));
-    }
-    INPUT::from_f64(as_f64).ok_or_else(|| {
-        Failed::because(
-            FailedError::ParametersError,
-            &format!("{name} value {as_f64} cannot be represented by the input type"),
-        )
-    })
-}
-
-fn convert_svc_prediction<INPUT, OUTPUT>(value: INPUT) -> Result<OUTPUT, Failed>
-where
-    INPUT: RealNumber + FloatNumber,
-    OUTPUT: Number + Ord + Unsigned,
-{
-    let as_f64 = value
-        .to_f64()
-        .ok_or_else(|| Failed::predict("prediction not representable"))?;
-    if !as_f64.is_finite() {
-        return Err(Failed::predict(
-            "support vector classifier produced a non-finite prediction",
-        ));
-    }
-    let rounded = as_f64.round();
-    if (rounded - as_f64).abs() > f64::EPSILON {
-        return Err(Failed::predict(&format!(
-            "support vector classifier produced a non-integer class value {as_f64}"
-        )));
-    }
-    OUTPUT::from_f64(rounded).ok_or_else(|| {
-        Failed::predict(
-            &format!(
-                "support vector classifier prediction {rounded} cannot be represented in the output type"
-            ),
-        )
-    })
-}
-
 /// Wrapper around Smartcore's Bernoulli naive Bayes implementation that stores the
 /// optional binarization threshold used during training.
 ///
@@ -450,12 +268,18 @@ where
 /// let model = BernoulliNBModel::<f64, u32, Vec<u32>>::untrained();
 /// assert!(matches!(model.binarize(), None));
 /// ```
+#[derive(Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "INPUT: Serialize, OUTPUT: Serialize, OutputArray: Serialize",
+    deserialize = "INPUT: DeserializeOwned, OUTPUT: DeserializeOwned, OutputArray: DeserializeOwned"
+))]
 pub struct BernoulliNBModel<INPUT, OUTPUT, OutputArray>
 where
     INPUT: RealNumber + FloatNumber,
     OUTPUT: Number + Ord + Unsigned,
     OutputArray: Array1<OUTPUT>,
 {
+    #[serde(with = "cbor_payload")]
     model: DenseBernoulliNB<INPUT, OUTPUT, OutputArray>,
     binarize: Option<INPUT>,
 }
@@ -496,6 +320,16 @@ where
 }
 
 /// Supported classification algorithms.
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "algorithm",
+    content = "model",
+    rename_all = "snake_case",
+    bound(
+        serialize = "INPUT: Serialize + DeserializeOwned, OUTPUT: Serialize, InputArray: Serialize, OutputArray: Serialize",
+        deserialize = "INPUT: DeserializeOwned, OUTPUT: DeserializeOwned, InputArray: DeserializeOwned, OutputArray: DeserializeOwned"
+    )
+)]
 pub enum ClassificationAlgorithm<INPUT, OUTPUT, InputArray, OutputArray>
 where
     INPUT: RealNumber + FloatNumber + 'static,
@@ -556,12 +390,13 @@ where
     BernoulliNB(BernoulliNBModel<INPUT, OUTPUT, OutputArray>),
     /// Gaussian naive Bayes classifier
     GaussianNB(
+        #[serde(with = "cbor_payload")]
         smartcore::naive_bayes::gaussian::GaussianNB<INPUT, OUTPUT, InputArray, OutputArray>,
     ),
     /// Categorical naive Bayes classifier
-    CategoricalNB(DenseCategoricalNB<OUTPUT, OutputArray>),
+    CategoricalNB(#[serde(with = "cbor_payload")] DenseCategoricalNB<OUTPUT, OutputArray>),
     /// Multinomial naive Bayes classifier
-    MultinomialNB(DenseMultinomialNB<OUTPUT, OutputArray>),
+    MultinomialNB(#[serde(with = "cbor_payload")] DenseMultinomialNB<OUTPUT, OutputArray>),
 }
 
 impl<INPUT, OUTPUT, InputArray, OutputArray>
@@ -702,39 +537,24 @@ where
                         "support vector classifier settings not provided",
                     )
                 })?;
-                let (prepared, initial_kernel) = PreparedSVCParameters::<INPUT>::new(svc_settings)?;
                 let kfold = settings.get_kfolds();
-                let mut initial_kernel = Some(initial_kernel);
-                let mut test_scores: Vec<f64> = Vec::with_capacity(kfold.n_splits);
-                let mut train_scores: Vec<f64> = Vec::with_capacity(kfold.n_splits);
+                let mut test_score = Vec::with_capacity(kfold.n_splits);
+                let mut train_score = Vec::with_capacity(kfold.n_splits);
                 for (train_idx, test_idx) in kfold.split(x) {
                     let train_x = x.take(&train_idx, 0);
                     let train_y = y.take(&train_idx);
                     let test_x = x.take(&test_idx, 0);
                     let test_y = y.take(&test_idx);
-                    let params = if let Some(kernel) = initial_kernel.take() {
-                        prepared.boxed_params::<OUTPUT, InputArray, OutputArray>(kernel)
-                    } else {
-                        prepared.boxed_params_from_template::<OUTPUT, InputArray, OutputArray>()
-                    };
-                    let fold_model = OwnedSupportVectorClassifier::fit_with_parameters(
-                        &train_x, &train_y, params,
-                    )?;
-                    let train_pred = fold_model.predict_array(&train_x)?;
-                    let test_pred = fold_model.predict_array(&test_x)?;
-                    train_scores.push(metric(&train_y, &train_pred));
-                    test_scores.push(metric(&test_y, &test_pred));
+                    let fold_model =
+                        OwnedSupportVectorClassifier::fit(&train_x, &train_y, svc_settings)?;
+                    train_score.push(metric(&train_y, &fold_model.predict_array(&train_x)?));
+                    test_score.push(metric(&test_y, &fold_model.predict_array(&test_x)?));
                 }
                 let result = CrossValidationResult {
-                    test_score: test_scores,
-                    train_score: train_scores,
+                    test_score,
+                    train_score,
                 };
-                let (final_prepared, final_kernel) =
-                    PreparedSVCParameters::<INPUT>::new(svc_settings)?;
-                let final_params =
-                    final_prepared.boxed_params::<OUTPUT, InputArray, OutputArray>(final_kernel);
-                let final_model =
-                    OwnedSupportVectorClassifier::fit_with_parameters(x, y, final_params)?;
+                let final_model = OwnedSupportVectorClassifier::fit(x, y, svc_settings)?;
                 Ok((result, Self::SupportVectorClassifier(Some(final_model))))
             }
             Self::BernoulliNB(_) => {
@@ -964,10 +784,7 @@ where
                         "support vector classifier settings not provided",
                     )
                 })?;
-                let (prepared, initial_kernel) = PreparedSVCParameters::<INPUT>::new(svc_settings)?;
-                let params =
-                    prepared.boxed_params::<OUTPUT, InputArray, OutputArray>(initial_kernel);
-                let model = OwnedSupportVectorClassifier::fit_with_parameters(x, y, params)?;
+                let model = OwnedSupportVectorClassifier::fit(x, y, svc_settings)?;
                 Self::SupportVectorClassifier(Some(model))
             }
             Self::BernoulliNB(_) => {
@@ -1231,6 +1048,33 @@ where
             algorithms.push(Self::default_multinomial_nb());
         }
         algorithms
+    }
+
+    fn validate_persisted(encoded: &serde_json::Value) -> Result<(), String> {
+        let kind = required_field(encoded, "algorithm", "classifier")?
+            .as_str()
+            .ok_or_else(|| "classifier tag must be a string".to_string())?;
+        let model = required_field(encoded, "model", "classifier")?;
+        let fields: &[&str] = match kind {
+            "decision_tree_classifier" => &["nodes", "classes"],
+            "random_forest_classifier" => &["trees", "classes"],
+            "k_n_n_classifier" => &["classes", "y", "knn_algorithm", "weight", "k"],
+            "logistic_regression" => &["coefficients", "intercept", "classes"],
+            "support_vector_classifier" => &["classes", "kernel", "pairs"],
+            "bernoulli_n_b" => &["model"],
+            _ => &[],
+        };
+        if model.is_null() {
+            return Err(format!("persisted {kind} has no fitted state"));
+        }
+        for field in fields {
+            let value = required_field(model, field, kind)?;
+            if value.is_null() || (*field != "pairs" && value.as_array().is_some_and(Vec::is_empty))
+            {
+                return Err(format!("persisted {kind} is missing fitted {field}"));
+            }
+        }
+        Ok(())
     }
 }
 

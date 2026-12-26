@@ -1,6 +1,12 @@
 //! Implementation of clustering model training.
 
-use crate::model::{ModelError, ModelResult};
+use crate::model::{
+    ModelError, ModelResult,
+    persistence::{
+        ArtifactHeader, PersistenceError, PersistenceResult, cbor_payload, read_artifact,
+        write_atomic,
+    },
+};
 use crate::settings::{ClusteringAlgorithmName, ClusteringSettings};
 use crate::{
     algorithms::ClusteringAlgorithm,
@@ -9,10 +15,61 @@ use crate::{
 use comfy_table::{
     Attribute, Cell, Table, modifiers::UTF8_SOLID_INNER_BORDERS, presets::UTF8_FULL,
 };
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use smartcore::cluster::{dbscan::DBSCAN, kmeans::KMeans};
+use smartcore::error::Failed;
 use smartcore::linalg::basic::arrays::{Array1, Array2};
+use smartcore::metrics::distance::euclidian::Euclidian;
 use smartcore::numbers::{basenum::Number, floatnum::FloatNumber, realnum::RealNumber};
 use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
+use std::path::Path;
+
+const MODEL_FORMAT: &str = "automl-clustering-model";
+
+type FittedDbscan<I, C, X, Y> = DBSCAN<I, C, X, Y, Euclidian<I>>;
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "algorithm", content = "model", rename_all = "snake_case")]
+enum ClusterPayload<K, D> {
+    KMeans(K),
+    Agglomerative,
+    Dbscan(D),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(bound(
+    serialize = "P: Serialize, A: Serialize, M: Serialize",
+    deserialize = "P: Deserialize<'de>, A: Deserialize<'de>, M: DeserializeOwned"
+))]
+struct ClusterArtifactEntry<P, A, M> {
+    fitted: P,
+    assignments: A,
+    #[serde(with = "cbor_payload")]
+    metrics: Option<M>,
+}
+
+#[derive(Serialize)]
+struct ClusterArtifactRef<'a, E> {
+    #[serde(flatten)]
+    header: ArtifactHeader,
+    input_columns: usize,
+    settings: &'a ClusteringSettings,
+    entries: Vec<E>,
+}
+
+#[derive(Deserialize)]
+struct ClusterArtifact<E> {
+    input_columns: usize,
+    settings: ClusteringSettings,
+    entries: Vec<E>,
+}
+
+type OwnedClusterEntry<I, C, X, Y> = ClusterArtifactEntry<
+    ClusterPayload<KMeans<I, C, X, Y>, FittedDbscan<I, C, X, Y>>,
+    Y,
+    HCVScore<C>,
+>;
 
 /// Trains clustering models
 pub struct ClusteringModel<INPUT, CLUSTER, InputArray, ClusterArray>
@@ -24,10 +81,11 @@ where
 {
     /// Settings for the model.
     settings: ClusteringSettings,
-    /// Training data.
-    x_train: InputArray,
+    input_columns: usize,
+    /// Raw training data is available on models created with [`Self::new`].
+    x_train: Option<InputArray>,
     /// Trained clustering algorithms.
-    trained_algorithms: Vec<TrainedClusteringAlgorithm<INPUT, CLUSTER, InputArray, ClusterArray>>,
+    trained_algorithms: Vec<ModelEntry<INPUT, CLUSTER, InputArray, ClusterArray>>,
 }
 
 impl<INPUT, CLUSTER, InputArray, ClusterArray>
@@ -42,22 +100,48 @@ where
     pub fn new(x: InputArray, settings: ClusteringSettings) -> Self {
         Self {
             settings,
-            x_train: x,
+            input_columns: x.shape().1,
+            x_train: Some(x),
             trained_algorithms: Vec::new(),
         }
     }
 
     /// Train the model using every configured algorithm.
+    ///
+    /// # Panics
+    ///
+    /// Panics if training fails. Use [`Self::try_train`] to handle errors.
     pub fn train(&mut self) {
-        self.trained_algorithms.clear();
+        self.try_train().expect("clustering training failed");
+    }
 
-        for algorithm_name in self.settings.selected_algorithms() {
-            let algorithm = ClusteringAlgorithm::from_name(algorithm_name);
-            let fitted = algorithm.fit(&self.x_train, &self.settings);
-            let mut trained = TrainedClusteringAlgorithm::new(algorithm_name, fitted);
-            trained.compute_baseline(&self.x_train, &self.settings);
-            self.trained_algorithms.push(trained);
+    /// Train every configured algorithm and record its fitted assignments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Failed`] if training data is unavailable, fitting fails, or
+    /// the configured output type cannot represent the fitted cluster labels.
+    pub fn try_train(&mut self) -> Result<(), Failed> {
+        let x = self
+            .x_train
+            .as_ref()
+            .ok_or_else(|| Failed::fit("a loaded clustering model has no raw training data"))?;
+        let (rows, columns) = x.shape();
+        if rows == 0 || columns == 0 {
+            return Err(Failed::fit(
+                "clustering requires at least one row and one column",
+            ));
         }
+        let mut trained = Vec::new();
+        for name in self.settings.selected_algorithms() {
+            let fitted = ClusteringAlgorithm::from_name(name).fit(x, &self.settings)?;
+            let assignments = fitted
+                .training_assignments(x, &self.settings)
+                .map_err(|error| Failed::fit(&error.to_string()))?;
+            trained.push(ModelEntry::new(name, fitted, assignments, None));
+        }
+        self.trained_algorithms = trained;
+        Ok(())
     }
 
     /// Retrieve the trained algorithm identifiers in order of training.
@@ -69,54 +153,235 @@ where
             .collect()
     }
 
-    /// Predict cluster assignments for new data using the first trained algorithm.
+    /// Predict cluster assignments using the first trained algorithm.
+    ///
+    /// Agglomerative clustering clusters the supplied batch independently.
+    /// Use [`Self::training_assignments`] to read the original fitted labels.
     ///
     /// # Errors
     ///
-    /// Returns [`ModelError::NotTrained`] if the model has not been trained.
+    /// Returns [`ModelError::NotTrained`] if the model is untrained, or
+    /// [`ModelError::Inference`] if input validation or prediction fails.
     pub fn predict(&self, x: &InputArray) -> ModelResult<ClusterArray> {
-        let algorithm = self
+        let entry = self
             .trained_algorithms
             .first()
             .ok_or(ModelError::NotTrained)?;
-        algorithm.predict(x, &self.settings)
+        self.predict_entry(entry, x)
     }
 
     /// Predict cluster assignments with a specific algorithm.
     ///
+    /// Agglomerative clustering clusters the supplied batch independently.
+    ///
     /// # Errors
     ///
-    /// Returns [`ModelError::NotTrained`] if the requested algorithm has not been trained.
+    /// Returns [`ModelError::NotTrained`] if the requested algorithm is
+    /// unavailable, or [`ModelError::Inference`] if prediction fails.
     pub fn predict_with(
         &self,
         algorithm: ClusteringAlgorithmName,
         x: &InputArray,
     ) -> ModelResult<ClusterArray> {
-        let trained = self
-            .trained_algorithms
-            .iter()
-            .find(|entry| entry.algorithm_name == algorithm)
-            .ok_or(ModelError::NotTrained)?;
-        trained.predict(x, &self.settings)
+        self.predict_entry(self.entry(algorithm)?, x)
     }
 
-    /// Evaluate clustering results against known labels.
+    /// Read fitted cluster assignments in the original training row order.
     ///
-    /// # Arguments
-    /// * `truth` - Ground truth cluster labels.
+    /// # Errors
+    ///
+    /// Returns [`ModelError::NotTrained`] if the requested algorithm is unavailable.
+    pub fn training_assignments(
+        &self,
+        algorithm: ClusteringAlgorithmName,
+    ) -> ModelResult<&ClusterArray> {
+        Ok(&self.entry(algorithm)?.assignments)
+    }
+
+    /// Evaluate the fitted assignments against labels in the original training row order.
     ///
     /// # Panics
     ///
-    /// Panics if the model has not been trained.
+    /// Panics if the number of labels differs from the fitted assignment count.
     pub fn evaluate(&mut self, truth: &ClusterArray) {
         for trained in &mut self.trained_algorithms {
-            let predicted = trained
-                .predict(&self.x_train, &self.settings)
-                .expect("model must be trained before evaluation");
+            assert_eq!(truth.shape(), trained.assignments.shape());
             let mut scores = ClusterMetrics::<CLUSTER>::hcv_score();
-            scores.compute(truth, &predicted);
+            scores.compute(truth, &trained.assignments);
             trained.metrics = Some(scores);
         }
+    }
+
+    /// Save the fitted clustering comparison as a versioned JSON artifact.
+    ///
+    /// The artifact includes every fitted algorithm, assignments in training row
+    /// order, and available evaluation scores. `DBSCAN` state can retain training
+    /// examples needed to assign new observations.
+    ///
+    /// # Examples
+    ///
+    /// Save and restore the fitted assignments of an agglomerative comparison.
+    ///
+    /// ```
+    /// use std::{error::Error, path::Path};
+    /// use automl::{ClusteringModel, ClusteringSettings, DenseMatrix};
+    /// use automl::settings::ClusteringAlgorithmName::Agglomerative;
+    ///
+    /// fn round_trip(path: &Path) -> Result<(), Box<dyn Error>> {
+    ///     type Model = ClusteringModel<f64, u8, DenseMatrix<f64>, Vec<u8>>;
+    ///     let data = DenseMatrix::from_2d_array(&[&[0.0], &[0.1], &[9.0], &[9.1]])?;
+    ///     let settings = ClusteringSettings::default().with_algorithm(Agglomerative);
+    ///     let mut model = Model::new(data, settings);
+    ///     model.try_train()?;
+    ///     model.save(path)?;
+    ///
+    ///     let loaded = Model::load(path)?;
+    ///     assert_eq!(model.training_assignments(Agglomerative)?,
+    ///                loaded.training_assignments(Agglomerative)?);
+    ///     Ok(())
+    /// }
+    /// # fn main() -> Result<(), Box<dyn Error>> {
+    /// #     let directory = std::env::temp_dir().join(format!("automl-cluster-{}", std::process::id()));
+    /// #     std::fs::create_dir(&directory)?;
+    /// #     let path = directory.join("model.json");
+    /// #     let result = round_trip(&path);
+    /// #     let _ = std::fs::remove_file(path);
+    /// #     std::fs::remove_dir(directory)?;
+    /// #     result
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PersistenceError::NotTrained`] if there is no fitted comparison,
+    /// or a persistence error if encoding or writing fails.
+    pub fn save(&self, path: impl AsRef<Path>) -> PersistenceResult<()>
+    where
+        INPUT: Serialize,
+        CLUSTER: Serialize,
+        InputArray: Serialize,
+        ClusterArray: Serialize,
+    {
+        if self.trained_algorithms.is_empty() {
+            return Err(PersistenceError::NotTrained);
+        }
+        let entries = self
+            .trained_algorithms
+            .iter()
+            .map(|entry| {
+                let fitted = match &entry.algorithm {
+                    ClusteringAlgorithm::KMeans(Some(model)) => ClusterPayload::KMeans(model),
+                    ClusteringAlgorithm::DBSCAN(Some(model)) => ClusterPayload::Dbscan(model),
+                    ClusteringAlgorithm::Agglomerative(_) => ClusterPayload::Agglomerative,
+                    _ => return Err(PersistenceError::NotTrained),
+                };
+                Ok(ClusterArtifactEntry {
+                    fitted,
+                    assignments: &entry.assignments,
+                    metrics: entry.metrics.as_ref(),
+                })
+            })
+            .collect::<PersistenceResult<Vec<_>>>()?;
+        write_atomic(
+            path.as_ref(),
+            &ClusterArtifactRef {
+                header: ArtifactHeader::new(MODEL_FORMAT),
+                input_columns: self.input_columns,
+                settings: &self.settings,
+                entries,
+            },
+        )
+    }
+
+    /// Restore fitted clustering algorithms and their original assignments.
+    ///
+    /// A restored model can predict, evaluate, and save again. Use [`Self::new`]
+    /// with raw training data to fit a fresh model. Load artifacts from trusted sources.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistence error when reading, decoding, or validation fails.
+    pub fn load(path: impl AsRef<Path>) -> PersistenceResult<Self>
+    where
+        INPUT: DeserializeOwned,
+        CLUSTER: DeserializeOwned,
+        InputArray: DeserializeOwned,
+        ClusterArray: DeserializeOwned,
+    {
+        let encoded = read_artifact(path.as_ref(), MODEL_FORMAT)?;
+        let artifact: ClusterArtifact<OwnedClusterEntry<INPUT, CLUSTER, InputArray, ClusterArray>> =
+            serde_json::from_value(encoded)
+                .map_err(|error| PersistenceError::Decode(error.to_string()))?;
+        let Some(first) = artifact.entries.first() else {
+            return Err(PersistenceError::InvalidFormat(
+                "clustering artifact has no fitted algorithms".to_string(),
+            ));
+        };
+        let rows = first.assignments.shape();
+        if artifact.input_columns == 0 || rows == 0 {
+            return Err(PersistenceError::InvalidFormat(
+                "clustering artifact has empty training dimensions".to_string(),
+            ));
+        }
+        let mut trained = Vec::with_capacity(artifact.entries.len());
+        for entry in artifact.entries {
+            if entry.assignments.shape() != rows {
+                return Err(PersistenceError::InvalidFormat(
+                    "clustering assignment counts differ".to_string(),
+                ));
+            }
+            let (name, model) = match entry.fitted {
+                ClusterPayload::KMeans(model) => (
+                    ClusteringAlgorithmName::KMeans,
+                    ClusteringAlgorithm::KMeans(Some(model)),
+                ),
+                ClusterPayload::Agglomerative => (
+                    ClusteringAlgorithmName::Agglomerative,
+                    ClusteringAlgorithm::Agglomerative(None),
+                ),
+                ClusterPayload::Dbscan(model) => (
+                    ClusteringAlgorithmName::DBSCAN,
+                    ClusteringAlgorithm::DBSCAN(Some(model)),
+                ),
+            };
+            trained.push(ModelEntry::new(
+                name,
+                model,
+                entry.assignments,
+                entry.metrics,
+            ));
+        }
+        Ok(Self {
+            settings: artifact.settings,
+            input_columns: artifact.input_columns,
+            x_train: None,
+            trained_algorithms: trained,
+        })
+    }
+
+    fn entry(
+        &self,
+        name: ClusteringAlgorithmName,
+    ) -> ModelResult<&ModelEntry<INPUT, CLUSTER, InputArray, ClusterArray>> {
+        self.trained_algorithms
+            .iter()
+            .find(|entry| entry.algorithm_name == name)
+            .ok_or(ModelError::NotTrained)
+    }
+
+    fn predict_entry(
+        &self,
+        entry: &ModelEntry<INPUT, CLUSTER, InputArray, ClusterArray>,
+        x: &InputArray,
+    ) -> ModelResult<ClusterArray> {
+        let expected = self.input_columns;
+        let actual = x.shape().1;
+        if actual != expected {
+            return Err(ModelError::Inference(format!(
+                "expected {expected} feature columns, received {actual}"
+            )));
+        }
+        entry.algorithm.predict(x, &self.settings)
     }
 }
 
@@ -179,7 +444,7 @@ impl ClusterBaseline {
 }
 
 /// Trained clustering algorithm with optional metrics.
-struct TrainedClusteringAlgorithm<INPUT, CLUSTER, InputArray, ClusterArray>
+struct ModelEntry<INPUT, CLUSTER, InputArray, ClusterArray>
 where
     INPUT: RealNumber + FloatNumber,
     CLUSTER: Number + Ord,
@@ -188,12 +453,12 @@ where
 {
     algorithm_name: ClusteringAlgorithmName,
     algorithm: ClusteringAlgorithm<INPUT, CLUSTER, InputArray, ClusterArray>,
+    assignments: ClusterArray,
     metrics: Option<HCVScore<CLUSTER>>,
-    baseline: Option<ClusterBaseline>,
+    baseline: ClusterBaseline,
 }
 
-impl<INPUT, CLUSTER, InputArray, ClusterArray>
-    TrainedClusteringAlgorithm<INPUT, CLUSTER, InputArray, ClusterArray>
+impl<INPUT, CLUSTER, InputArray, ClusterArray> ModelEntry<INPUT, CLUSTER, InputArray, ClusterArray>
 where
     INPUT: RealNumber + FloatNumber,
     CLUSTER: Number + Ord,
@@ -203,38 +468,25 @@ where
     fn new(
         algorithm_name: ClusteringAlgorithmName,
         algorithm: ClusteringAlgorithm<INPUT, CLUSTER, InputArray, ClusterArray>,
+        assignments: ClusterArray,
+        metrics: Option<HCVScore<CLUSTER>>,
     ) -> Self {
+        let mut clusters = BTreeSet::new();
+        let mut noise = 0;
+        for &label in assignments.iterator(0) {
+            if algorithm_name == ClusteringAlgorithmName::DBSCAN && label == CLUSTER::zero() {
+                noise += 1;
+            } else {
+                clusters.insert(label);
+            }
+        }
         Self {
             algorithm_name,
             algorithm,
-            metrics: None,
-            baseline: None,
+            assignments,
+            metrics,
+            baseline: ClusterBaseline::new(clusters.len(), noise),
         }
-    }
-
-    fn predict(&self, x: &InputArray, settings: &ClusteringSettings) -> ModelResult<ClusterArray> {
-        self.algorithm.predict(x, settings)
-    }
-
-    fn compute_baseline(&mut self, x: &InputArray, settings: &ClusteringSettings) {
-        let Ok(predictions) = self.predict(x, settings) else {
-            self.baseline = None;
-            return;
-        };
-
-        let mut unique_clusters: BTreeSet<CLUSTER> = BTreeSet::new();
-        let mut noise_count = 0_usize;
-
-        for label in predictions.iterator(0) {
-            let value = *label;
-            if self.algorithm_name == ClusteringAlgorithmName::DBSCAN && value == CLUSTER::zero() {
-                noise_count += 1;
-            } else {
-                unique_clusters.insert(value);
-            }
-        }
-
-        self.baseline = Some(ClusterBaseline::new(unique_clusters.len(), noise_count));
     }
 
     fn display_row(&self) -> Vec<String> {
@@ -252,19 +504,10 @@ where
             ("-".to_string(), "-".to_string(), "-".to_string())
         };
 
-        let (clusters, noise) = if let Some(baseline) = &self.baseline {
-            (
-                baseline.cluster_count.to_string(),
-                baseline.noise_count.to_string(),
-            )
-        } else {
-            ("-".to_string(), "-".to_string())
-        };
-
         vec![
             self.algorithm_name.to_string(),
-            clusters,
-            noise,
+            self.baseline.cluster_count.to_string(),
+            self.baseline.noise_count.to_string(),
             homogeneity,
             completeness,
             v_measure,

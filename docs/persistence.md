@@ -1,59 +1,62 @@
-# Model persistence (0.3.2)
+# Model persistence
 
-Train a regressor, call `model.save("model.json")`, and restore it with
-`RegressionModel::<f64, f64, DenseMatrix<f64>, Vec<f64>>::load("model.json")`.
-Use matching input/output numeric and container types when loading.
-Supply raw feature columns in training order. Trained and loaded models both
-return `ModelError::Inference` for a mismatched column count before applying
-preprocessing.
-The runnable `diabetes_regression` example demonstrates the complete workflow.
+All built-in regression, classification, and clustering models support
+`save(path)` and `load(path)`. Use the same model, numeric, and container types
+when loading. Send raw features in the same column order used for training.
 
-## Supported state
+## Supervised models
 
-Linear, ridge, lasso, elastic-net, decision-tree, random-forest, extra-trees,
-KNN, and support-vector regressors preserve their predictions. All fitted
-preprocessing steps travel with the selected estimator, including category maps,
-imputation statistics, scalers, PCA/SVD projections, and generated features.
-SVR supports linear, polynomial, RBF, and sigmoid kernels, including models
-whose prediction is only the fitted bias. XGBoost in SmartCore 0.4.2 does not
-expose the required serialized state and returns `UnsupportedAlgorithm`.
-To train a regressor for export, apply
-`.skip(RegressionAlgorithm::default_xgboost_regressor())` to your regression
-settings before training, as shown in the diabetes example.
+A regression or classification artifact stores the selected estimator,
+the fitted preprocessing pipeline, and the expected input column count.
+It also records the current settings, which can differ from the settings
+at the last successful training run. Reloaded models can predict and save
+again. To train again, construct a model with raw features and targets.
 
-The artifact stores one selected estimator, fitted preprocessing, the raw input
-column count, and the current public settings. Public settings describe the
-configuration at save time and can differ from the last successful training run.
-A failed retraining attempt preserves the prior estimator and preprocessing.
-The wrapper's training buffers, cross-validation scores, and leaderboard are
-omitted. Loaded models support prediction and saving again. Construct a fresh
-model with training data to call `train()`.
+Use `train_with_algorithm` to evaluate and fit a specific configured estimator
+for export. The `diabetes_regression` example runs a model comparison and
+demonstrates regression save and load.
 
-## Format and handling
+- **Regression** covers linear, ridge, lasso, elastic net, decision trees,
+  random forests, extra trees, KNN, support vector regression, and XGBoost.
+- **Classification** covers decision trees, random forests, KNN, logistic
+  regression, support vector classification, and Gaussian, Bernoulli,
+  multinomial, and categorical naive Bayes.
 
-Format version 1 explicitly records the SmartCore model version (0.4.2).
-The loader validates these headers and supported fitted-state shapes before
-deserializing. This is a versioned inference artifact, not a promise that future
-SmartCore layouts will remain compatible. JSON uses exact float round trips so
-numeric category keys survive reload unchanged.
+Support vector models store fitted support vectors, coefficients, and their
+kernel. The classifier stores each fitted pairwise decision and breaks voting
+ties by choosing the smallest label. Naive Bayes state is encoded as CBOR
+inside the JSON file so valid infinite log probabilities survive reload.
 
-A save writes a temporary file in the destination directory and atomically
-replaces the destination after successful serialization. Unsupported models are
-rejected before touching the destination. New Unix artifacts use mode 0600;
-replacement retains the destination's existing permissions. Parent directories
-must already exist. I/O and format failures are returned as `PersistenceError`.
+## Clustering models
 
-Load trusted artifacts only. Structural checks are not a security boundary for
-adversarial files. Estimators can retain training-derived data: KNN stores example
-rows and targets, and SVR stores support vectors. Omitting wrapper training buffers
-does not anonymize an artifact.
+A clustering artifact stores every algorithm fitted in the comparison, its
+assignments in training row order, and evaluation scores when available.
+Use `training_assignments(algorithm)` to recover the original labels after
+loading. K-means and DBSCAN can assign new observations with the fitted model.
+Agglomerative `predict_with` clusters the supplied batch independently.
 
-## Validation
+A reloaded clustering model can predict, evaluate the saved assignments
+against reference labels, and save again. Call `ClusteringModel::new` with
+raw data before fitting again.
 
-`cargo test --test model_persistence` covers the nine families, f32 and f64,
-all four SVR kernels, four KNN distances and both neighbor search strategies,
-preprocessing variants, prediction column counts, re-saving, failed retraining,
-artifact validation, and replacement behavior. It also loads a checked-in version-1
-artifact with a known prediction. The fixture uses synthetic training rows with
-standardization fitted before linear regression. The `save` API example runs with
-`cargo test --doc`. Unix permission checks are platform-specific.
+## File format and compatibility
+
+AutoML 0.4 uses format version 2 and SmartCore 0.4.10. The loader checks the
+artifact format and version before decoding fitted state. Keep AutoML 0.3.2
+to run version-1 artifacts, or retrain and export with 0.4.0.
+Lasso requires a fitted intercept because SmartCore 0.4.10's prediction path
+expects one.
+
+Saves replace the destination atomically. The parent directory must exist.
+On Unix, new files use mode 0600, and overwrites retain the destination's
+existing permissions. Load files from trusted sources. An artifact may contain
+training examples or training-derived data, including KNN or DBSCAN examples,
+support vectors, and cluster assignments.
+
+## Verification
+
+`cargo test --test model_persistence` covers all 22 built-in algorithm families,
+atomic save behavior, prediction and assignment parity, and malformed artifacts.
+It includes a checked-in format-2 fixture with known predictions and verifies
+that the format-1 fixture reports a version error. The public examples run with
+`cargo test --doc`.

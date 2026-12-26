@@ -23,7 +23,7 @@ use automl::settings::{
     PreprocessingStep, RandomForestRegressorParameters, RegressionSettings, SVRParameters,
     ScaleParams, ScaleStrategy, StandardizeParams,
 };
-use automl::{DenseMatrix, RegressionAlgorithm, RegressionModel};
+use automl::{DenseMatrix, RegressionModel};
 use diabetes_dataset::load_diabetes_dataset;
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -56,10 +56,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .with_c(12.5)
                 .with_eps(0.05)
                 .with_kernel(Kernel::RBF(0.35)),
-        )
-        // SmartCore 0.4.2 does not expose serializable XGBoost state, so keep
-        // this save/load example's winner within the persisted model set.
-        .skip(RegressionAlgorithm::default_xgboost_regressor());
+        );
 
     let mut model = RegressionModel::new(features, targets, settings);
     model.train()?;

@@ -9,6 +9,7 @@ use smartcore::cluster::{
     dbscan::{DBSCAN, DBSCANParameters},
     kmeans::{KMeans, KMeansParameters},
 };
+use smartcore::error::Failed;
 use smartcore::linalg::basic::arrays::{Array1, Array2};
 use smartcore::metrics::distance::euclidian::Euclidian;
 use smartcore::numbers::{basenum::Number, floatnum::FloatNumber, realnum::RealNumber};
@@ -76,42 +77,55 @@ where
     }
 
     /// Fit the algorithm
-    pub(crate) fn fit(self, x: &InputArray, settings: &ClusteringSettings) -> Self {
-        match self {
-            Self::KMeans(_) => {
-                let model = KMeans::fit(
-                    x,
-                    KMeansParameters::default()
-                        .with_k(settings.k)
-                        .with_max_iter(settings.max_iter),
-                )
-                .expect(
-                    "Error during training. This is likely a bug in the AutoML library. Please open an issue on GitHub.",
-                );
-                Self::KMeans(Some(model))
-            }
+    pub(crate) fn fit(self, x: &InputArray, settings: &ClusteringSettings) -> Result<Self, Failed> {
+        Ok(match self {
+            Self::KMeans(_) => Self::KMeans(Some(KMeans::fit(
+                x,
+                KMeansParameters::default()
+                    .with_k(settings.k)
+                    .with_max_iter(settings.max_iter),
+            )?)),
             Self::Agglomerative(_) => {
-                let model = AgglomerativeClustering::fit(
-                    x,
-                    AgglomerativeClusteringParameters::default().with_n_clusters(settings.k),
-                )
-                .expect(
-                    "Error during training. This is likely a bug in the AutoML library. Please open an issue on GitHub.",
-                );
-                Self::Agglomerative(Some(model))
+                Self::Agglomerative(Some(Self::fit_agglomerative(x, settings.k)?))
             }
-            Self::DBSCAN(_) => {
-                let model = DBSCAN::fit(
-                    x,
-                    DBSCANParameters::default()
-                        .with_eps(settings.eps)
-                        .with_min_samples(settings.min_samples),
-                )
-                .expect(
-                    "Error during training. This is likely a bug in the AutoML library. Please open an issue on GitHub.",
-                );
-                Self::DBSCAN(Some(model))
-            }
+            Self::DBSCAN(_) => Self::DBSCAN(Some(DBSCAN::fit(
+                x,
+                DBSCANParameters::default()
+                    .with_eps(settings.eps)
+                    .with_min_samples(settings.min_samples),
+            )?)),
+        })
+    }
+
+    fn fit_agglomerative(
+        x: &InputArray,
+        clusters: usize,
+    ) -> Result<AgglomerativeClustering<INPUT, CLUSTER, InputArray, ClusterArray>, Failed> {
+        if clusters == 0 || x.shape().0 == 0 {
+            return Err(Failed::fit(
+                "agglomerative clustering requires rows and a positive cluster count",
+            ));
+        }
+        AgglomerativeClustering::fit(
+            x,
+            AgglomerativeClusteringParameters::default().with_n_clusters(clusters),
+        )
+    }
+
+    pub(crate) fn training_assignments(
+        &self,
+        x: &InputArray,
+        settings: &ClusteringSettings,
+    ) -> ModelResult<ClusterArray> {
+        match self {
+            Self::Agglomerative(Some(model)) => model
+                .labels
+                .iter()
+                .map(|&label| {
+                    CLUSTER::from_usize(label).ok_or(ModelError::InvalidClusterLabel(label))
+                })
+                .collect(),
+            _ => self.predict(x, settings),
         }
     }
 
@@ -126,11 +140,8 @@ where
                 .predict(x)
                 .map_err(|e| ModelError::Inference(e.to_string())),
             Self::Agglomerative(_) => {
-                let model = AgglomerativeClustering::<INPUT, usize, InputArray, Vec<usize>>::fit(
-                    x,
-                    AgglomerativeClusteringParameters::default().with_n_clusters(settings.k),
-                )
-                .map_err(|e| ModelError::Inference(e.to_string()))?;
+                let model = Self::fit_agglomerative(x, settings.k)
+                    .map_err(|e| ModelError::Inference(e.to_string()))?;
                 model
                     .labels
                     .into_iter()

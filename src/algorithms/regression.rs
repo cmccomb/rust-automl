@@ -14,9 +14,11 @@ use crate::model::{
     },
     supervised::Algorithm,
 };
-use crate::settings::{RegressionSettings, SVRParameters, SettingsError, XGRegressorParameters};
+use crate::settings::{
+    LassoParameters, RegressionSettings, SVRParameters, SettingsError, XGRegressorParameters,
+};
 use crate::utils::distance::{Distance, KNNRegressorDistance};
-use crate::utils::kernels::SmartcoreKernel;
+use crate::utils::kernels::{SmartcoreKernel, validate_persisted_kernel};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::ser::Error as _;
 use serde::{Deserialize, Serialize};
@@ -76,7 +78,7 @@ where
     }
 }
 
-// Projection of SmartCore 0.4.2's private SVR Serde representation. Any
+// Projection of SmartCore 0.4.10's private SVR Serde representation. Any
 // SmartCore upgrade must revalidate these field names and bump the artifact
 // format if the persisted inference state changes.
 #[derive(Deserialize)]
@@ -130,45 +132,8 @@ where
         if !self.bias.to_f64().is_some_and(f64::is_finite) {
             return Err("persisted SVR bias is not finite".to_string());
         }
-        validate_svr_kernel(&self.kernel)
+        validate_persisted_kernel(&self.kernel)
     }
-}
-
-fn validate_svr_kernel(kernel: &smartcore::svm::Kernels) -> Result<(), String> {
-    match kernel {
-        smartcore::svm::Kernels::Linear => Ok(()),
-        smartcore::svm::Kernels::RBF { gamma } => {
-            validate_kernel_parameter(*gamma, "RBF gamma", true)
-        }
-        smartcore::svm::Kernels::Polynomial {
-            degree,
-            gamma,
-            coef0,
-        } => {
-            validate_kernel_parameter(*degree, "polynomial degree", true)?;
-            validate_kernel_parameter(*gamma, "polynomial gamma", true)?;
-            validate_kernel_parameter(*coef0, "polynomial coef0", false)
-        }
-        smartcore::svm::Kernels::Sigmoid { gamma, coef0 } => {
-            validate_kernel_parameter(*gamma, "sigmoid gamma", false)?;
-            validate_kernel_parameter(*coef0, "sigmoid coef0", false)
-        }
-    }
-}
-
-fn validate_kernel_parameter(
-    value: Option<f64>,
-    name: &str,
-    must_be_positive: bool,
-) -> Result<(), String> {
-    let value = value.ok_or_else(|| format!("persisted SVR kernel is missing {name}"))?;
-    if !value.is_finite() {
-        return Err(format!("persisted SVR {name} is not finite"));
-    }
-    if must_be_positive && value <= 0.0 {
-        return Err(format!("persisted SVR {name} must be positive"));
-    }
-    Ok(())
 }
 
 enum SupportVectorRegressorState<INPUT, InputArray>
@@ -522,6 +487,24 @@ where
     })
 }
 
+fn checked_lasso_parameters(params: Option<&LassoParameters>) -> Result<LassoParameters, Failed> {
+    let params = params.ok_or_else(|| {
+        Failed::because(
+            FailedError::ParametersError,
+            "lasso regression settings not provided",
+        )
+    })?;
+    // SmartCore 0.4.10 leaves the intercept unset when disabled, but its
+    // prediction path always unwraps the fitted intercept.
+    if !params.fit_intercept {
+        return Err(Failed::because(
+            FailedError::ParametersError,
+            "lasso requires an intercept with SmartCore 0.4.10",
+        ));
+    }
+    Ok(params.clone())
+}
+
 fn sanitize_xgboost_parameters(
     params: &XGRegressorParameters,
 ) -> Result<SmartcoreXGRegressorParameters, Failed> {
@@ -847,7 +830,6 @@ where
         Option<OwnedSupportVectorRegressor<INPUT, OUTPUT, InputArray, OutputArray>>,
     ),
     /// Gradient boosting regressor (`XGBoost`)
-    #[serde(skip)]
     XGBoostRegressor(Option<SmartcoreXGRegressor<INPUT, OUTPUT, InputArray, OutputArray>>),
 }
 
@@ -926,12 +908,7 @@ where
             RegressionAlgorithm::Lasso(_) => Self::cross_validate_with(
                 self,
                 smartcore::linear::lasso::Lasso::new(),
-                settings.lasso_settings.clone().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "lasso regression settings not provided",
-                    )
-                })?,
+                checked_lasso_parameters(settings.lasso_settings.as_ref())?,
                 x,
                 y,
                 settings,
@@ -1152,12 +1129,7 @@ where
             Self::Lasso(_) => Self::Lasso(smartcore::linear::lasso::Lasso::fit(
                 x,
                 y,
-                settings.lasso_settings.clone().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "lasso regression settings not provided",
-                    )
-                })?,
+                checked_lasso_parameters(settings.lasso_settings.as_ref())?,
             )?),
             Self::Ridge(_) => {
                 Self::Ridge(smartcore::linear::ridge_regression::RidgeRegression::fit(
@@ -1502,10 +1474,7 @@ where
 
     fn persistence_error(&self) -> Option<String> {
         match self {
-            Self::XGBoostRegressor(_) => Some(
-                "SmartCore 0.4.2 does not expose serializable XGBoost inference state. +                 Train with `.skip(RegressionAlgorithm::default_xgboost_regressor())` +                 to select a regressor that can be saved."
-                    .to_string(),
-            ),
+            Self::XGBoostRegressor(None) => Some("XGBoost has no trained state".to_string()),
             Self::SupportVectorRegressor(None) => {
                 Some("support vector regressor has no trained state".to_string())
             }
@@ -1527,7 +1496,12 @@ where
             "k_n_n_regressor" => validate_knn(model, algorithm),
             "support_vector_regressor" => validate_svr(model, algorithm),
             "x_g_boost_regressor" => {
-                Err("SmartCore 0.4.2 XGBoost state is not supported in model artifacts".to_string())
+                let regressors = required_field(model, "regressors", algorithm)?;
+                if as_array(regressors, algorithm)?.is_empty() {
+                    return Err("persisted XGBoost has no fitted trees".to_string());
+                }
+                as_object(required_field(model, "parameters", algorithm)?, algorithm)?;
+                Ok(())
             }
             _ => Err(format!(
                 "unsupported regression algorithm tag {algorithm:?}"
