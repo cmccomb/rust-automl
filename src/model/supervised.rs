@@ -6,6 +6,7 @@ use std::{
     fs::File,
     io::BufReader,
     path::Path,
+    time::{Duration, Instant},
 };
 
 use crate::model::{
@@ -32,6 +33,7 @@ use smartcore::linalg::{
         svd::SVDDecomposable,
     },
 };
+use smartcore::model_selection::{BaseKFold, CrossValidationResult};
 use smartcore::numbers::{basenum::Number, floatnum::FloatNumber, realnum::RealNumber};
 
 const MODEL_FORMAT: &str = "automl-supervised-model";
@@ -82,7 +84,8 @@ pub trait Algorithm<ASettings>: Sized {
     /// Returns [`Failed`] if the underlying algorithm cannot produce predictions.
     fn predict(&self, x: &Self::InputArray) -> Result<Self::OutputArray, Failed>;
 
-    /// Perform cross-validation and return a trained model entry.
+    /// Perform cross-validation on the supplied features and return a trained
+    /// model entry.
     ///
     /// # Errors
     ///
@@ -93,6 +96,41 @@ pub trait Algorithm<ASettings>: Sized {
         y: &Self::OutputArray,
         settings: &ASettings,
     ) -> Result<ComparisonEntry<Self>, Failed>;
+
+    /// Supply the scoring function for shared cross-validation.
+    ///
+    /// Implement this together with [`Self::fit_for_cross_validation`] to
+    /// compare all candidates on the same folds with fold-local preprocessing.
+    /// The default delegates to [`Self::cross_validate_model`] for models without
+    /// a preprocessing pipeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns a settings error if the requested metric cannot be computed.
+    #[allow(clippy::type_complexity)]
+    fn cross_validation_metric(
+        _settings: &ASettings,
+    ) -> Result<Option<fn(&Self::OutputArray, &Self::OutputArray) -> f64>, SettingsError> {
+        Ok(None)
+    }
+
+    /// Fit a fresh instance of this algorithm on a prepared feature matrix.
+    ///
+    /// [`SupervisedModel::train`] uses this method for each training fold and
+    /// again for the selected algorithm on all training rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Failed`] if fitting fails or this algorithm does not implement
+    /// shared cross-validation.
+    fn fit_for_cross_validation(
+        &self,
+        _x: &Self::InputArray,
+        _y: &Self::OutputArray,
+        _settings: &ASettings,
+    ) -> Result<Self, Failed> {
+        Err(Failed::fit("algorithm does not support fold-local fitting"))
+    }
 
     /// Retrieve all algorithm variants available for comparison.
     fn all_algorithms(settings: &ASettings) -> Vec<Self>;
@@ -167,8 +205,6 @@ where
     input_columns: usize,
     /// Original training features used to recompute preprocessing steps.
     x_train_raw: InputArray,
-    /// Preprocessed training features fed to algorithms.
-    x_train: InputArray,
     /// Training targets.
     y_train: OutputArray,
     /// Comparison results for trained models.
@@ -199,12 +235,10 @@ where
     /// Create a new supervised model.
     pub fn new(x: InputArray, y: OutputArray, settings: S) -> Self {
         let input_columns = x.shape().1;
-        let x_train_raw = x.clone();
         Self {
             settings,
             input_columns,
-            x_train_raw,
-            x_train: x,
+            x_train_raw: x,
             y_train: y,
             comparison: Vec::new(),
             comparison_metric: None,
@@ -221,15 +255,18 @@ where
     /// available; an initially untrained model remains untrained. Changes to
     /// [`Self::settings`] are not rolled back.
     ///
-    /// Preprocessing is fitted on the full training matrix before
-    /// cross-validation. Reserve a separate test set before training to
-    /// evaluate a model with fitted preprocessing on unseen data.
+    /// Built-in algorithms are compared on the same folds. Each fold fits
+    /// preprocessing on its training rows and applies the fitted transformation
+    /// to its validation rows. The selected algorithm and its preprocessing are
+    /// then fitted on the full training set for prediction.
     ///
     /// # Errors
     ///
-    /// Returns [`Failed`] if no algorithms are selected, the fold count is outside
-    /// `2..=number_of_training_rows`, preprocessing or an algorithm fails, or the
-    /// model was loaded without training data.
+    /// Returns [`Failed`] if feature and target row counts differ, no algorithms
+    /// are selected, the fold count is outside `2..=number_of_training_rows`,
+    /// preprocessing or fitting fails, or the model was loaded without training
+    /// data. Custom algorithms need shared cross-validation support to train
+    /// with a preprocessing pipeline.
     pub fn train(&mut self) -> Result<(), Failed> {
         if !self.has_training_data {
             return Err(Failed::fit(
@@ -238,6 +275,12 @@ where
         }
         let sup = self.settings.supervised();
         let rows = self.x_train_raw.shape().0;
+        if rows != self.y_train.shape() {
+            return Err(Failed::because(
+                FailedError::ParametersError,
+                "training feature and target row counts must match",
+            ));
+        }
         if sup.number_of_folds < 2 || sup.number_of_folds > rows {
             return Err(Failed::because(
                 FailedError::ParametersError,
@@ -256,20 +299,100 @@ where
 
         // Build the complete next run before replacing any fitted state.
         let mut preprocessor = Preprocessor::new();
-        let x_train = preprocessor
-            .fit_transform(self.x_train_raw.clone(), &sup.preprocessing)
-            .map_err(|err| Self::preprocessing_failed(&err))?;
-        let comparison = algorithms
-            .into_iter()
-            .map(|alg| alg.cross_validate_model(&x_train, &self.y_train, &self.settings))
-            .collect::<Result<Vec<_>, _>>()?;
+        let metric = A::cross_validation_metric(&self.settings)
+            .map_err(|err| Failed::because(FailedError::ParametersError, &err.to_string()))?;
+        let mut comparison = if let Some(metric) = metric {
+            self.compare_on_shared_folds(algorithms, metric)?
+        } else {
+            if !sup.preprocessing.is_empty() {
+                return Err(Failed::fit(
+                    "this algorithm must implement shared cross-validation to use preprocessing",
+                ));
+            }
+            algorithms
+                .into_iter()
+                .map(|alg| {
+                    alg.cross_validate_model(&self.x_train_raw, &self.y_train, &self.settings)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Self::sort(&mut comparison, sup.sort_by);
+        if metric.is_some()
+            && let Some(best) = comparison.first_mut()
+        {
+            let x_train = preprocessor
+                .fit_transform(self.x_train_raw.clone(), &sup.preprocessing)
+                .map_err(|err| Self::preprocessing_failed(&err))?;
+            let start = Instant::now();
+            best.algorithm =
+                best.algorithm
+                    .fit_for_cross_validation(&x_train, &self.y_train, &self.settings)?;
+            best.duration += start.elapsed();
+        }
 
         self.comparison_metric = Some(sup.sort_by);
         self.preprocessor = preprocessor;
-        self.x_train = x_train;
         self.comparison = comparison;
-        self.sort();
         Ok(())
+    }
+
+    fn compare_on_shared_folds(
+        &self,
+        algorithms: Vec<A>,
+        metric: fn(&OutputArray, &OutputArray) -> f64,
+    ) -> Result<Vec<ComparisonEntry<A>>, Failed> {
+        let sup = self.settings.supervised();
+        let kfold = sup.get_kfolds();
+        let mut comparison: Vec<_> = algorithms
+            .into_iter()
+            .map(|algorithm| ComparisonEntry {
+                algorithm,
+                result: CrossValidationResult {
+                    train_score: Vec::with_capacity(kfold.n_splits),
+                    test_score: Vec::with_capacity(kfold.n_splits),
+                },
+                duration: Duration::ZERO,
+            })
+            .collect();
+
+        for (fold, (train, validation)) in kfold.split(&self.x_train_raw).enumerate() {
+            let mut preprocessor = Preprocessor::new();
+            let train_x = preprocessor
+                .fit_transform(self.x_train_raw.take(&train, 0), &sup.preprocessing)
+                .map_err(|err| {
+                    Failed::because(
+                        FailedError::ParametersError,
+                        &format!("fold {} preprocessing fit: {err}", fold + 1),
+                    )
+                })?;
+            let validation_x = preprocessor
+                .preprocess(self.x_train_raw.take(&validation, 0))
+                .map_err(|err| {
+                    Failed::fit(&format!(
+                        "fold {} validation preprocessing: {err}",
+                        fold + 1
+                    ))
+                })?;
+            let train_y = self.y_train.take(&train);
+            let validation_y = self.y_train.take(&validation);
+            for entry in &mut comparison {
+                let start = Instant::now();
+                let fitted =
+                    entry
+                        .algorithm
+                        .fit_for_cross_validation(&train_x, &train_y, &self.settings)?;
+                entry
+                    .result
+                    .train_score
+                    .push(metric(&train_y, &fitted.predict(&train_x)?));
+                entry
+                    .result
+                    .test_score
+                    .push(metric(&validation_y, &fitted.predict(&validation_x)?));
+                entry.duration += start.elapsed();
+            }
+        }
+        Ok(comparison)
     }
 
     /// Predict using the selected estimator and its fitted preprocessing.
@@ -472,8 +595,7 @@ where
         Ok(Self {
             settings: artifact.settings,
             input_columns: artifact.input_columns,
-            x_train_raw: empty_features.clone(),
-            x_train: empty_features,
+            x_train_raw: empty_features,
             y_train: OutputArray::zeros(0),
             comparison: Vec::new(),
             comparison_metric: None,
@@ -496,16 +618,15 @@ where
             .ok_or(ModelError::NotTrained)
     }
 
-    fn sort(&mut self) {
-        let sort_by = &self.settings.supervised().sort_by;
-        self.comparison.sort_by(|a, b| {
+    fn sort(comparison: &mut [ComparisonEntry<A>], sort_by: Metric) {
+        comparison.sort_by(|a, b| {
             a.result
                 .mean_test_score()
                 .partial_cmp(&b.result.mean_test_score())
                 .unwrap_or(Equal)
         });
         if matches!(sort_by, Metric::RSquared | Metric::Accuracy) {
-            self.comparison.reverse();
+            comparison.reverse();
         }
     }
 
@@ -561,5 +682,68 @@ where
         }
 
         write!(f, "{table}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::settings::{
+        ColumnSelector, ImputeParams, ImputeStrategy, Metric, PreprocessingStep,
+    };
+    use crate::{DenseMatrix, RegressionAlgorithm, RegressionModel, RegressionSettings};
+
+    #[test]
+    fn validation_rows_do_not_influence_the_imputer() {
+        let features =
+            DenseMatrix::from_2d_array(&[&[f64::NAN], &[0.0], &[2.0], &[10.0], &[12.0], &[14.0]])
+                .unwrap();
+        let targets = vec![0.0_f64, 0.0, 2.0, 10.0, 12.0, 14.0];
+        let settings = RegressionSettings::default()
+            .with_number_of_folds(2)
+            .sorted_by(Metric::MeanAbsoluteError)
+            .only(&RegressionAlgorithm::default_linear())
+            .add_step(PreprocessingStep::Impute(ImputeParams {
+                selector: ColumnSelector::All,
+                strategy: ImputeStrategy::Mean,
+            }));
+        let mut model = RegressionModel::new(features, targets, settings);
+        model.train().unwrap();
+
+        // The two training-fold means are 1 and 12. Imputing the held-out
+        // NaN with 12 gives one error of 12 across three validation rows.
+        let mut scores = model.comparison[0].result.test_score.clone();
+        scores.sort_by(f64::total_cmp);
+        assert_eq!(scores.len(), 2);
+        assert!((scores[0] - 1.0 / 3.0).abs() < 1e-10);
+        assert!((scores[1] - 4.0).abs() < 1e-10);
+
+        // Refitting on all rows imputes at the full feature mean. The
+        // linear model's prediction there is the full target mean.
+        let missing = DenseMatrix::from_2d_array(&[&[f64::NAN]]).unwrap();
+        let prediction = model.predict(missing).unwrap()[0];
+        assert!((prediction - 38.0 / 6.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn candidates_use_the_same_shuffled_folds() {
+        let features =
+            DenseMatrix::from_2d_array(&[&[0.0], &[1.0], &[2.0], &[3.0], &[4.0], &[5.0]]).unwrap();
+        let targets = vec![0.0, 1.0, 4.0, 9.0, 16.0, 25.0];
+        let settings = RegressionSettings::default()
+            .with_number_of_folds(2)
+            .shuffle_data(true)
+            .sorted_by(Metric::MeanAbsoluteError);
+        let metric = settings.get_metric().unwrap();
+        let model = RegressionModel::new(features, targets, settings);
+        let entries = model
+            .compare_on_shared_folds(
+                vec![
+                    RegressionAlgorithm::default_linear(),
+                    RegressionAlgorithm::default_linear(),
+                ],
+                metric,
+            )
+            .unwrap();
+        assert_eq!(entries[0].result.test_score, entries[1].result.test_score);
     }
 }

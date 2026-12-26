@@ -191,7 +191,8 @@ fn knn_distances_and_search_algorithms_round_trip() {
 #[test]
 fn preprocessing_variants_round_trip() {
     use automl::settings::{
-        CategoricalEncoderParams, CategoricalEncoding, ColumnFilterParams, PowerTransformParams,
+        CategoricalEncoderParams, CategoricalEncoding, ColumnFilterParams, PowerTransform,
+        PowerTransformParams,
     };
     for step in [
         PreprocessingStep::AddInteractions,
@@ -210,7 +211,10 @@ fn preprocessing_variants_round_trip() {
             encoding: CategoricalEncoding::one_hot(false),
             selector: ColumnSelector::Include(vec![2]),
         }),
-        PreprocessingStep::PowerTransform(PowerTransformParams::default()),
+        PreprocessingStep::PowerTransform(PowerTransformParams {
+            selector: ColumnSelector::All,
+            transform: PowerTransform::Log { offset: 1.0 },
+        }),
         PreprocessingStep::FilterColumns(ColumnFilterParams::default()),
     ] {
         round_trip_settings(

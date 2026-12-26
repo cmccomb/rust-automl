@@ -2,6 +2,9 @@
 
 ## 0.3.2
 
+- Compare built-in regressors and classifiers on common cross-validation folds.
+  Fit preprocessing on each fold's training rows, then refit the selected
+  estimator and preprocessing on the full training set for inference.
 - Add versioned JSON `save`/`load` for nine regression families and their fitted
   preprocessing. Loaded models predict and can be saved again without training data.
 - Validate raw input column counts before prediction for both trained and loaded
