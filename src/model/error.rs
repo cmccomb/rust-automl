@@ -10,7 +10,7 @@ pub enum ModelError {
     NotTrained,
     /// The predicted cluster label could not be converted to the target type.
     InvalidClusterLabel(usize),
-    /// Underlying algorithm failed during inference.
+    /// Input validation, preprocessing, or the underlying algorithm failed during inference.
     Inference(String),
 }
 

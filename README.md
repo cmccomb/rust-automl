@@ -10,7 +10,7 @@ Train, compare, and predict with machine-learning models in Rust, using
 ## Install
 
 ```toml
-automl = "0.3.1"
+automl = "0.3.2"
 ```
 
 ## Quickstart
@@ -54,7 +54,8 @@ Configure algorithms and pipelines through
 [`settings`](https://docs.rs/automl/latest/automl/settings/index.html).
 Fitted preprocessing is reused for inference. See the
 [cookbook](https://docs.rs/automl/latest/automl/cookbook/index.html) for pipeline
-recipes and complete workflows.
+recipes and [preprocessing documentation](docs/preprocessing.md) for how
+preprocessing interacts with cross-validation.
 
 ## Examples and CSV input
 
@@ -68,3 +69,22 @@ CSV loading is available without feature flags through
 and [`load_labeled_csv`](https://docs.rs/automl/latest/automl/utils/fn.load_labeled_csv.html).
 
 [API documentation](https://docs.rs/automl) · [Changelog](CHANGELOG.md)
+
+## Save and reload a regressor
+
+After training, call `model.save("model.json")`. Load it with
+`RegressionModel::<f64, f64, DenseMatrix<f64>, Vec<f64>>::load("model.json")`
+to predict without refitting. Pass the same number of raw feature columns in
+the same order as during training.
+
+The default regression settings include `XGBoost`, which `SmartCore` 0.4.2 cannot
+serialize. To train for export, add
+`.skip(RegressionAlgorithm::default_xgboost_regressor())` to your settings.
+The [diabetes example](examples/diabetes_regression.rs) demonstrates the full
+workflow with fitted preprocessing.
+
+Artifacts include the selected estimator, fitted preprocessing, and expected
+input column count. Loaded models are inference-only and can be saved again.
+Artifacts can contain training-derived data, including KNN examples and SVR
+support vectors. Load files from trusted sources.
+See [persistence details](docs/persistence.md).

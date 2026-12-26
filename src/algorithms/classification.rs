@@ -581,150 +581,13 @@ where
         + 'static,
     OutputArray: MutArrayView1<OUTPUT> + Sized + Clone + Array1<OUTPUT> + 'static,
 {
-    #[allow(clippy::too_many_lines)]
     fn fit_inner(
         self,
         x: &InputArray,
         y: &OutputArray,
         settings: &ClassificationSettings,
     ) -> Result<Self, Failed> {
-        Ok(match self {
-            Self::DecisionTreeClassifier(_) => Self::DecisionTreeClassifier(
-                smartcore::tree::decision_tree_classifier::DecisionTreeClassifier::fit(
-                    x,
-                    y,
-                    settings
-                        .decision_tree_classifier_settings
-                        .clone()
-                        .ok_or_else(|| {
-                            Failed::because(
-                                FailedError::ParametersError,
-                                "decision tree classifier settings not provided",
-                            )
-                        })?,
-                )?,
-            ),
-            Self::KNNClassifier(_) => {
-                let params = settings
-                    .knn_classifier_settings
-                    .as_ref()
-                    .ok_or_else(|| {
-                        Failed::because(
-                            FailedError::ParametersError,
-                            "KNN classifier settings not provided",
-                        )
-                    })?
-                    .to_classifier_params::<INPUT>()
-                    .map_err(|e| Failed::because(FailedError::ParametersError, &e.to_string()))?;
-                Self::KNNClassifier(smartcore::neighbors::knn_classifier::KNNClassifier::fit(
-                    x, y, params,
-                )?)
-            }
-            Self::RandomForestClassifier(_) => Self::RandomForestClassifier(
-                smartcore::ensemble::random_forest_classifier::RandomForestClassifier::fit(
-                    x,
-                    y,
-                    settings
-                        .random_forest_classifier_settings
-                        .clone()
-                        .ok_or_else(|| {
-                            Failed::because(
-                                FailedError::ParametersError,
-                                "random forest classifier settings not provided",
-                            )
-                        })?,
-                )?,
-            ),
-            Self::LogisticRegression(_) => {
-                let lr_settings =
-                    settings
-                        .logistic_regression_settings
-                        .as_ref()
-                        .ok_or_else(|| {
-                            Failed::because(
-                                FailedError::ParametersError,
-                                "logistic regression settings not provided",
-                            )
-                        })?;
-
-                let params = LogisticRegressionParameters {
-                    solver: lr_settings.solver.clone(),
-                    alpha: {
-                        let alpha = INPUT::from(lr_settings.alpha).ok_or_else(|| {
-                            Failed::input("alpha value cannot be represented as input type")
-                        })?;
-                        if !alpha.is_finite() {
-                            return Err(Failed::input("alpha value must be finite"));
-                        }
-                        alpha
-                    },
-                };
-
-                Self::LogisticRegression(
-                    smartcore::linear::logistic_regression::LogisticRegression::fit(x, y, params)?,
-                )
-            }
-            Self::SupportVectorClassifier(_) => {
-                let svc_settings = settings.svc_settings.as_ref().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "support vector classifier settings not provided",
-                    )
-                })?;
-                let (prepared, initial_kernel) = PreparedSVCParameters::<INPUT>::new(svc_settings)?;
-                let params =
-                    prepared.boxed_params::<OUTPUT, InputArray, OutputArray>(initial_kernel);
-                let model = OwnedSupportVectorClassifier::fit_with_parameters(x, y, params)?;
-                Self::SupportVectorClassifier(Some(model))
-            }
-            Self::BernoulliNB(_) => {
-                let params = settings.bernoulli_nb_settings.clone().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "Bernoulli NB settings not provided",
-                    )
-                })?;
-                let typed_params = convert_bernoulli_parameters::<INPUT>(&params)?;
-                let threshold = typed_params.binarize;
-                let converted = prepare_bernoulli_dense_matrix::<INPUT, _>(x, threshold)?;
-                let mut fit_params = typed_params.clone();
-                fit_params.binarize = None;
-                let model = SmartcoreBernoulliNB::fit(&converted, y, fit_params)?;
-                Self::BernoulliNB(BernoulliNBModel::trained(model, threshold))
-            }
-            Self::GaussianNB(_) => {
-                Self::GaussianNB(smartcore::naive_bayes::gaussian::GaussianNB::fit(
-                    x,
-                    y,
-                    settings.gaussian_nb_settings.clone().ok_or_else(|| {
-                        Failed::because(
-                            FailedError::ParametersError,
-                            "Gaussian NB settings not provided",
-                        )
-                    })?,
-                )?)
-            }
-            Self::CategoricalNB(_) => {
-                let params = settings.categorical_nb_settings.clone().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "Categorical NB settings not provided",
-                    )
-                })?;
-                let converted = convert_to_categorical_dense_matrix::<INPUT, OUTPUT, _>(x)?;
-                Self::CategoricalNB(CategoricalNB::fit(&converted, y, params)?)
-            }
-            Self::MultinomialNB(_) => {
-                let params = settings.multinomial_nb_settings.clone().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "Multinomial NB settings not provided",
-                    )
-                })?;
-                let converted = convert_to_multinomial_dense_matrix::<INPUT, OUTPUT, _>(x)?;
-                Self::MultinomialNB(SmartcoreMultinomialNB::fit(&converted, y, params)?)
-            }
-        })
+        self.fit_estimator(x, y, settings)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1011,6 +874,152 @@ where
         + 'static,
     OutputArray: MutArrayView1<OUTPUT> + Sized + Clone + Array1<OUTPUT> + 'static,
 {
+    #[allow(clippy::too_many_lines)]
+    fn fit_estimator(
+        &self,
+        x: &InputArray,
+        y: &OutputArray,
+        settings: &ClassificationSettings,
+    ) -> Result<Self, Failed> {
+        Ok(match self {
+            Self::DecisionTreeClassifier(_) => Self::DecisionTreeClassifier(
+                smartcore::tree::decision_tree_classifier::DecisionTreeClassifier::fit(
+                    x,
+                    y,
+                    settings
+                        .decision_tree_classifier_settings
+                        .clone()
+                        .ok_or_else(|| {
+                            Failed::because(
+                                FailedError::ParametersError,
+                                "decision tree classifier settings not provided",
+                            )
+                        })?,
+                )?,
+            ),
+            Self::KNNClassifier(_) => {
+                let params = settings
+                    .knn_classifier_settings
+                    .as_ref()
+                    .ok_or_else(|| {
+                        Failed::because(
+                            FailedError::ParametersError,
+                            "KNN classifier settings not provided",
+                        )
+                    })?
+                    .to_classifier_params::<INPUT>()
+                    .map_err(|e| Failed::because(FailedError::ParametersError, &e.to_string()))?;
+                Self::KNNClassifier(smartcore::neighbors::knn_classifier::KNNClassifier::fit(
+                    x, y, params,
+                )?)
+            }
+            Self::RandomForestClassifier(_) => Self::RandomForestClassifier(
+                smartcore::ensemble::random_forest_classifier::RandomForestClassifier::fit(
+                    x,
+                    y,
+                    settings
+                        .random_forest_classifier_settings
+                        .clone()
+                        .ok_or_else(|| {
+                            Failed::because(
+                                FailedError::ParametersError,
+                                "random forest classifier settings not provided",
+                            )
+                        })?,
+                )?,
+            ),
+            Self::LogisticRegression(_) => {
+                let lr_settings =
+                    settings
+                        .logistic_regression_settings
+                        .as_ref()
+                        .ok_or_else(|| {
+                            Failed::because(
+                                FailedError::ParametersError,
+                                "logistic regression settings not provided",
+                            )
+                        })?;
+
+                let params = LogisticRegressionParameters {
+                    solver: lr_settings.solver.clone(),
+                    alpha: {
+                        let alpha = INPUT::from(lr_settings.alpha).ok_or_else(|| {
+                            Failed::input("alpha value cannot be represented as input type")
+                        })?;
+                        if !alpha.is_finite() {
+                            return Err(Failed::input("alpha value must be finite"));
+                        }
+                        alpha
+                    },
+                };
+
+                Self::LogisticRegression(
+                    smartcore::linear::logistic_regression::LogisticRegression::fit(x, y, params)?,
+                )
+            }
+            Self::SupportVectorClassifier(_) => {
+                let svc_settings = settings.svc_settings.as_ref().ok_or_else(|| {
+                    Failed::because(
+                        FailedError::ParametersError,
+                        "support vector classifier settings not provided",
+                    )
+                })?;
+                let (prepared, initial_kernel) = PreparedSVCParameters::<INPUT>::new(svc_settings)?;
+                let params =
+                    prepared.boxed_params::<OUTPUT, InputArray, OutputArray>(initial_kernel);
+                let model = OwnedSupportVectorClassifier::fit_with_parameters(x, y, params)?;
+                Self::SupportVectorClassifier(Some(model))
+            }
+            Self::BernoulliNB(_) => {
+                let params = settings.bernoulli_nb_settings.clone().ok_or_else(|| {
+                    Failed::because(
+                        FailedError::ParametersError,
+                        "Bernoulli NB settings not provided",
+                    )
+                })?;
+                let typed_params = convert_bernoulli_parameters::<INPUT>(&params)?;
+                let threshold = typed_params.binarize;
+                let converted = prepare_bernoulli_dense_matrix::<INPUT, _>(x, threshold)?;
+                let mut fit_params = typed_params.clone();
+                fit_params.binarize = None;
+                let model = SmartcoreBernoulliNB::fit(&converted, y, fit_params)?;
+                Self::BernoulliNB(BernoulliNBModel::trained(model, threshold))
+            }
+            Self::GaussianNB(_) => {
+                Self::GaussianNB(smartcore::naive_bayes::gaussian::GaussianNB::fit(
+                    x,
+                    y,
+                    settings.gaussian_nb_settings.clone().ok_or_else(|| {
+                        Failed::because(
+                            FailedError::ParametersError,
+                            "Gaussian NB settings not provided",
+                        )
+                    })?,
+                )?)
+            }
+            Self::CategoricalNB(_) => {
+                let params = settings.categorical_nb_settings.clone().ok_or_else(|| {
+                    Failed::because(
+                        FailedError::ParametersError,
+                        "Categorical NB settings not provided",
+                    )
+                })?;
+                let converted = convert_to_categorical_dense_matrix::<INPUT, OUTPUT, _>(x)?;
+                Self::CategoricalNB(CategoricalNB::fit(&converted, y, params)?)
+            }
+            Self::MultinomialNB(_) => {
+                let params = settings.multinomial_nb_settings.clone().ok_or_else(|| {
+                    Failed::because(
+                        FailedError::ParametersError,
+                        "Multinomial NB settings not provided",
+                    )
+                })?;
+                let converted = convert_to_multinomial_dense_matrix::<INPUT, OUTPUT, _>(x)?;
+                Self::MultinomialNB(SmartcoreMultinomialNB::fit(&converted, y, params)?)
+            }
+        })
+    }
+
     /// Default decision tree classifier algorithm
     #[must_use]
     pub fn default_decision_tree_classifier() -> Self {
@@ -1162,6 +1171,21 @@ where
                 model.predict(&converted)
             }
         }
+    }
+
+    fn cross_validation_metric(
+        settings: &ClassificationSettings,
+    ) -> Result<Option<fn(&OutputArray, &OutputArray) -> f64>, SettingsError> {
+        Self::metric(settings).map(Some)
+    }
+
+    fn fit_for_cross_validation(
+        &self,
+        x: &InputArray,
+        y: &OutputArray,
+        settings: &ClassificationSettings,
+    ) -> Result<Self, Failed> {
+        self.fit_estimator(x, y, settings)
     }
 
     fn cross_validate_model(

@@ -28,9 +28,18 @@ let classification = ClassificationSettings::default().with_preprocessing(
 );
 ```
 
-Pipelines preserve the order of steps. Stateful steps such as PCA, SVD, or
-standardization automatically fit during training and reuse the same fitted
-state when you call `predict`.
+Pipelines preserve the order of steps. During supervised cross-validation,
+each fold fits steps such as imputation, scaling, and PCA on that fold's
+training rows. Both its training and validation rows use those fitted
+transformations. Every candidate uses the same folds, including when shuffling.
+
+After comparison, `train` fits the selected estimator and its preprocessing on
+all training rows. `predict` reuses those transformations. Reserve a separate
+test set before training to evaluate the model chosen by cross-validation.
+
+Validation rows must fall within the fitted transform's domain. For example, set
+a log offset based on the expected feature range so every shifted value is positive,
+including values smaller than the minimum observed in a training fold.
 
 ### Supported preprocessing steps
 
