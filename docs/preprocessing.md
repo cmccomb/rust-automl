@@ -112,6 +112,11 @@ let caret_like = PreprocessingPipeline::new()
 
 ## Cross-validation and model selection
 
+For configured preprocessing, use `ClassificationModel` or `RegressionModel`
+and call `train` or `train_with_algorithm`. These model APIs keep the fitted
+pipeline for predictions on raw features. Algorithm-level `cv` returns a fitted
+estimator and requires the pipeline setting to be empty.
+
 Classification uses stratified folds by default. `with_validation_seed(seed)`
 shuffles reproducibly while retaining class proportions. Regression uses the
 same seed setting for shuffled K-fold validation. Set each estimator's seed

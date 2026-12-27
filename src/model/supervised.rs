@@ -385,14 +385,17 @@ where
     ///
     /// ```
     /// use automl::{ClassificationAlgorithm, ClassificationModel, ClassificationSettings, DenseMatrix};
+    /// use automl::settings::{PreprocessingStep, StandardizeParams};
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let features = DenseMatrix::from_2d_array(&[&[0.0], &[9.0], &[0.1], &[9.1]])?;
-    /// let labels = vec![1_u32, 2, 1, 2];
-    /// let settings = ClassificationSettings::default().with_number_of_folds(2);
+    /// let features = DenseMatrix::from_2d_array(&[&[100.0], &[101.0], &[110.0], &[111.0]])?;
+    /// let labels = vec![1_u32, 1, 2, 2];
+    /// let settings = ClassificationSettings::default()
+    ///     .with_number_of_folds(2)
+    ///     .add_step(PreprocessingStep::Standardize(StandardizeParams::default()));
     /// let mut model = ClassificationModel::new(features, labels, settings);
     /// model.train_with_algorithm(ClassificationAlgorithm::default_decision_tree_classifier())?;
-    /// let predictions = model.predict(DenseMatrix::from_2d_array(&[&[0.05], &[9.05]])?)?;
+    /// let predictions = model.predict(DenseMatrix::from_2d_array(&[&[100.5], &[110.5]])?)?;
     /// assert_eq!(predictions, vec![1, 2]);
     /// # Ok(())
     /// # }

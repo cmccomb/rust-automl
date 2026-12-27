@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::mem;
 use std::time::Instant;
 
-use super::supervised_train::SupervisedTrain;
+use super::supervised_train::{SupervisedTrain, require_empty_preprocessing};
 use crate::model::{
     ComparisonEntry,
     persistence::{
@@ -873,6 +873,7 @@ where
         y: &OutputArray,
         settings: &RegressionSettings<INPUT, OUTPUT, InputArray, OutputArray>,
     ) -> Result<(CrossValidationResult, Self), Failed> {
+        require_empty_preprocessing(&settings.supervised.preprocessing)?;
         let metric = Self::metric(settings)
             .map_err(|e| Failed::because(FailedError::ParametersError, &e.to_string()))?;
         match self {
@@ -1335,12 +1336,15 @@ where
         >>::fit(self, x, y, settings)
     }
 
-    /// Perform cross-validation for the algorithm.
+    /// Cross-validate the estimator and refit it on the supplied features.
+    ///
+    /// This method requires an empty preprocessing pipeline. For fold-local
+    /// preprocessing and predictions on raw features, use
+    /// [`crate::SupervisedModel::train_with_algorithm`].
     ///
     /// # Errors
     ///
-    /// Returns [`Failed`] if cross-validation fails.
-    #[allow(clippy::missing_errors_doc)]
+    /// Returns [`Failed`] if preprocessing is configured or cross-validation fails.
     pub fn cv(
         self,
         x: &InputArray,

@@ -1,7 +1,8 @@
+use automl::model::Algorithm;
 use automl::settings::{LassoParameters, Metric, PreprocessingStep, StandardizeParams};
 use automl::{
-    ClassificationModel, ClassificationSettings, DenseMatrix, ModelError, RegressionAlgorithm,
-    RegressionModel, RegressionSettings,
+    ClassificationAlgorithm, ClassificationModel, ClassificationSettings, DenseMatrix, ModelError,
+    RegressionAlgorithm, RegressionModel, RegressionSettings,
 };
 use smartcore::error::FailedError;
 
@@ -238,8 +239,6 @@ fn supplied_splits_are_shared_and_invalid_splits_preserve_the_report() {
 
 #[test]
 fn stratified_classification_splits_are_seeded_and_balanced() {
-    use automl::ClassificationAlgorithm;
-
     let rows: Vec<_> = (0_u32..24).map(|row| vec![f64::from(row)]).collect();
     let labels: Vec<_> = (0_u32..24)
         .map(|row| if row < 20 { 5 } else { 97 })
@@ -275,7 +274,7 @@ fn stratified_classification_splits_are_seeded_and_balanced() {
 
 #[test]
 fn probability_comparison_skips_candidates_without_probabilities() {
-    use automl::{CandidateStatus, ClassificationAlgorithm, ValidationSplit};
+    use automl::{CandidateStatus, ValidationSplit};
     let rows: Vec<_> = (0_u32..24).map(|row| vec![f64::from(row)]).collect();
     let labels: Vec<_> = (0_u32..24)
         .map(|row| if row < 12 { 4_u32 } else { 9 })
@@ -325,4 +324,45 @@ fn disabled_final_fit_still_exposes_validation_scores() {
     assert!(report.entries[0].mean_validation_score().is_some());
     assert_eq!(report.selected, None);
     assert_eq!(model.predict(query()), Err(ModelError::NotTrained));
+}
+
+#[test]
+fn classifier_cv_rejects_preprocessing_and_refits_on_untransformed_features() {
+    let x = DenseMatrix::from_2d_array(&[&[100.0], &[101.0], &[110.0], &[111.0]]).unwrap();
+    let y = vec![2_u32, 2, 7, 7];
+    let settings = ClassificationSettings::default().with_number_of_folds(2);
+    let with_pipeline = settings
+        .clone()
+        .add_step(PreprocessingStep::Standardize(StandardizeParams::default()));
+    let error = ClassificationAlgorithm::default_decision_tree_classifier()
+        .cv(&x, &y, &with_pipeline)
+        .err()
+        .expect("standalone classifier CV must reject preprocessing");
+    assert_eq!(error.error(), FailedError::ParametersError);
+    assert!(error.to_string().contains("train_with_algorithm"));
+
+    let (scores, fitted) = ClassificationAlgorithm::default_decision_tree_classifier()
+        .cv(&x, &y, &settings)
+        .unwrap();
+    assert_eq!(scores.test_score, vec![1.0, 1.0]);
+    assert_eq!(fitted.predict(&x).unwrap(), y);
+}
+
+#[test]
+fn regressor_cv_rejects_preprocessing_and_refits_on_untransformed_features() {
+    let (x, y) = data();
+    let with_pipeline =
+        linear_settings().add_step(PreprocessingStep::Standardize(StandardizeParams::default()));
+    let error = RegressionAlgorithm::default_linear()
+        .cv(&x, &y, &with_pipeline)
+        .err()
+        .expect("standalone regressor CV must reject preprocessing");
+    assert_eq!(error.error(), FailedError::ParametersError);
+    assert!(error.to_string().contains("train_with_algorithm"));
+
+    let (scores, fitted) = RegressionAlgorithm::default_linear()
+        .cv(&x, &y, &linear_settings())
+        .unwrap();
+    assert!(scores.mean_test_score() > 0.99);
+    assert!((fitted.predict(&query()).unwrap()[0] - 201.0).abs() < 1e-8);
 }
