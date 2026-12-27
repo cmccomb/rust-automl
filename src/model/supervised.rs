@@ -1,19 +1,21 @@
 //! Generic supervised model implementation.
 
 use std::{
-    cmp::Ordering::Equal,
+    cmp::Ordering,
     fmt::{Display, Formatter},
     path::Path,
     time::{Duration, Instant},
 };
 
 use crate::model::{
+    CandidateStatus, FoldScore, Leaderboard, LeaderboardEntry, ValidationSplit,
     comparison::ComparisonEntry,
     error::{ModelError, ModelResult},
     persistence::{
         ArtifactHeader, PersistenceError, PersistenceResult, read_artifact, write_atomic,
     },
     preprocessing::Preprocessor,
+    validation::validate_splits,
 };
 use crate::settings::{
     ClassificationSettings, FinalAlgorithm, Metric, RegressionSettings, SettingsError,
@@ -27,7 +29,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use smartcore::error::{Failed, FailedError};
 use smartcore::linalg::{
-    basic::arrays::{Array, Array1, Array2, MutArrayView1},
+    basic::{
+        arrays::{Array, Array1, Array2, MutArrayView1},
+        matrix::DenseMatrix,
+    },
     traits::{
         cholesky::CholeskyDecomposable, evd::EVDDecomposable, qr::QRDecomposable,
         svd::SVDDecomposable,
@@ -39,21 +44,43 @@ use smartcore::numbers::{basenum::Number, floatnum::FloatNumber, realnum::RealNu
 const MODEL_FORMAT: &str = "automl-supervised-model";
 
 #[derive(Serialize)]
-struct ModelArtifactRef<'a, A, S, P> {
+struct ModelArtifactRef<'a, A, P, O> {
     #[serde(flatten)]
     header: ArtifactHeader,
     input_columns: usize,
-    settings: &'a S,
+    settings: &'a serde_json::Value,
+    #[serde(skip_serializing_if = "<[O]>::is_empty")]
+    classes: &'a [O],
     algorithm: &'a A,
     preprocessor: &'a P,
 }
 
 #[derive(Deserialize)]
-struct ModelArtifact<A, S, P> {
+struct ModelArtifact<A, S, P, O> {
     input_columns: usize,
     settings: S,
+    classes: Option<Vec<O>>,
     algorithm: A,
     preprocessor: P,
+}
+
+type Candidate<A> = (LeaderboardEntry, Option<A>);
+type LabelMetric<Y> = fn(&Y, &Y) -> f64;
+
+fn invalid(message: &str) -> Failed {
+    Failed::because(FailedError::ParametersError, message)
+}
+
+fn rank_entries(a: &LeaderboardEntry, b: &LeaderboardEntry, metric: Metric) -> Ordering {
+    match (a.mean_validation_score(), b.mean_validation_score()) {
+        (Some(a), Some(b)) if metric.higher_is_better() => b.total_cmp(&a),
+        (Some(a), Some(b)) => a.total_cmp(&b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => {
+            (b.status == CandidateStatus::Completed).cmp(&(a.status == CandidateStatus::Completed))
+        }
+    }
 }
 
 /// Trait representing a supervised learning algorithm.
@@ -131,6 +158,62 @@ pub trait Algorithm<ASettings>: Sized {
     /// Retrieve all algorithm variants available for comparison.
     fn all_algorithms(settings: &ASettings) -> Vec<Self>;
 
+    /// Name used in the public training report.
+    fn candidate_name(&self) -> String {
+        std::any::type_name::<Self>().to_string()
+    }
+
+    /// Field containing this candidate's parameters in serialized settings.
+    fn parameter_key(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Override the default K-fold split generator for this algorithm family.
+    fn validation_splits(
+        _targets: &Self::OutputArray,
+        _settings: &SupervisedSettings,
+    ) -> Option<Vec<ValidationSplit>> {
+        None
+    }
+
+    /// Stable class labels in probability-column order.
+    fn class_labels(_targets: &Self::OutputArray) -> Vec<Self::Output> {
+        Vec::new()
+    }
+
+    /// Whether this estimator supplies class probabilities.
+    fn supports_probabilities(&self) -> bool {
+        false
+    }
+
+    /// Predict class probabilities on a prepared feature matrix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Failed`] if this estimator does not expose probabilities or cannot predict.
+    fn predict_probabilities(&self, _x: &Self::InputArray) -> Result<DenseMatrix<f64>, Failed> {
+        Err(Failed::predict(
+            "this estimator does not expose class probabilities",
+        ))
+    }
+
+    /// Score probability predictions for a validation split.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Failed`] for unsupported metrics or invalid predictions.
+    fn score_probabilities(
+        &self,
+        _x: &Self::InputArray,
+        _y: &Self::OutputArray,
+        _classes: &[Self::Output],
+        _metric: Metric,
+    ) -> Result<f64, Failed> {
+        Err(Failed::fit(
+            "this estimator does not support probability metrics",
+        ))
+    }
+
     /// Explain why this trained algorithm cannot be persisted, if applicable.
     ///
     /// Algorithms are persistable by default when their type implements Serde's
@@ -138,6 +221,18 @@ pub trait Algorithm<ASettings>: Sized {
     /// upstream model omits required state from its serialized representation.
     fn persistence_error(&self) -> Option<String> {
         None
+    }
+
+    /// Validate the stored probability-column labels against fitted model state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the probability labels are invalid.
+    fn validate_probability_labels(
+        _encoded: &serde_json::Value,
+        _classes: Option<&serde_json::Value>,
+    ) -> Result<(), String> {
+        Ok(())
     }
 
     /// Validate inference state after it has been restored from an artifact.
@@ -157,11 +252,20 @@ pub trait Algorithm<ASettings>: Sized {
 pub trait SupervisedLearningSettings {
     /// Get the inner [`SupervisedSettings`].
     fn supervised(&self) -> &SupervisedSettings;
+
+    /// Snapshot the configuration used by a training run for its report.
+    fn training_settings(&self) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 impl SupervisedLearningSettings for ClassificationSettings {
     fn supervised(&self) -> &SupervisedSettings {
         &self.supervised
+    }
+
+    fn training_settings(&self) -> Option<serde_json::Value> {
+        serde_json::to_value(self).ok()
     }
 }
 
@@ -173,11 +277,17 @@ where
     InputArray: CholeskyDecomposable<INPUT>
         + SVDDecomposable<INPUT>
         + EVDDecomposable<INPUT>
-        + QRDecomposable<INPUT>,
-    OutputArray: Array1<OUTPUT>,
+        + QRDecomposable<INPUT>
+        + Array2<INPUT>
+        + Clone,
+    OutputArray: Array1<OUTPUT> + Clone,
 {
     fn supervised(&self) -> &SupervisedSettings {
         &self.supervised
+    }
+
+    fn training_settings(&self) -> Option<serde_json::Value> {
+        serde_json::to_value(self).ok()
     }
 }
 
@@ -203,14 +313,12 @@ where
     x_train_raw: InputArray,
     /// Training targets.
     y_train: OutputArray,
-    /// Comparison results for trained models.
-    comparison: Vec<ComparisonEntry<A>>,
-    /// Metric used by the last successful comparison.
-    comparison_metric: Option<Metric>,
+    leaderboard: Option<Leaderboard>,
     /// Preprocessor for feature engineering.
     preprocessor: Preprocessor<A::Input, InputArray>,
-    /// Inference algorithm restored from a persisted artifact.
-    restored_algorithm: Option<A>,
+    fitted_algorithm: Option<A>,
+    probability_classes: Vec<A::Output>,
+    artifact_settings: Option<serde_json::Value>,
     /// Whether the model still owns the raw data required for training.
     has_training_data: bool,
 }
@@ -236,10 +344,11 @@ where
             input_columns,
             x_train_raw: x,
             y_train: y,
-            comparison: Vec::new(),
-            comparison_metric: None,
+            leaderboard: None,
             preprocessor: Preprocessor::new(),
-            restored_algorithm: None,
+            fitted_algorithm: None,
+            probability_classes: Vec::new(),
+            artifact_settings: None,
             has_training_data: true,
         }
     }
@@ -260,11 +369,11 @@ where
     ///
     /// Returns [`Failed`] if feature and target row counts differ, no algorithms
     /// are selected, the fold count is outside `2..=number_of_training_rows`,
-    /// preprocessing or fitting fails, or the model was loaded without training
-    /// data. Custom algorithms need shared cross-validation support to train
+    /// preprocessing fails, every candidate fails, or the model was loaded
+    /// without training data. Custom algorithms need shared cross-validation support to train
     /// with a preprocessing pipeline.
     pub fn train(&mut self) -> Result<(), Failed> {
-        self.train_selected(None)
+        self.train_selected(None, None)
     }
 
     /// Evaluate and fit one explicitly selected algorithm with the model's settings.
@@ -293,137 +402,378 @@ where
     ///
     /// Returns [`Failed`] for the same data, preprocessing, and fitting errors as [`Self::train`].
     pub fn train_with_algorithm(&mut self, algorithm: A) -> Result<(), Failed> {
-        self.train_selected(Some(algorithm))
+        self.train_selected(Some(algorithm), None)
     }
 
-    fn train_selected(&mut self, algorithm: Option<A>) -> Result<(), Failed> {
+    /// Compare candidates on caller-supplied row indices.
+    ///
+    /// The selected estimator is refitted on all supplied rows when the
+    /// settings request a final fit. Keep an independent test set outside
+    /// the supplied data when evaluating the final estimator.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use automl::{DenseMatrix, RegressionAlgorithm, RegressionModel, RegressionSettings, ValidationSplit};
+    /// use automl::settings::Metric;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let x = DenseMatrix::from_2d_array(&[&[0.0], &[1.0], &[2.0], &[3.0]])?;
+    /// let settings = RegressionSettings::default()
+    ///     .only(&RegressionAlgorithm::default_linear())
+    ///     .sorted_by(Metric::MeanAbsoluteError);
+    /// let mut model = RegressionModel::new(x, vec![1.0, 3.0, 5.0, 7.0], settings);
+    /// model.train_with_splits(&[ValidationSplit { train: vec![0, 1, 2], validation: vec![3] }])?;
+    /// let report = model.leaderboard().unwrap();
+    /// assert_eq!(report.entries[0].folds.len(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Failed`] for invalid splits, unsupported custom algorithms,
+    /// or the same training errors as [`Self::train`].
+    pub fn train_with_splits(&mut self, splits: &[ValidationSplit]) -> Result<(), Failed> {
+        self.train_selected(None, Some(splits))
+    }
+
+    /// Train one explicitly selected candidate on caller-supplied validation splits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::train_with_splits`].
+    pub fn train_with_algorithm_and_splits(
+        &mut self,
+        algorithm: A,
+        splits: &[ValidationSplit],
+    ) -> Result<(), Failed> {
+        self.train_selected(Some(algorithm), Some(splits))
+    }
+
+    /// Return the report from the last successful training run.
+    ///
+    /// A failed retraining attempt preserves the previous report. A loaded
+    /// artifact can run inference and has no training report.
+    #[must_use]
+    pub const fn leaderboard(&self) -> Option<&Leaderboard> {
+        self.leaderboard.as_ref()
+    }
+
+    fn train_selected(
+        &mut self,
+        algorithm: Option<A>,
+        explicit_splits: Option<&[ValidationSplit]>,
+    ) -> Result<(), Failed> {
+        let rows = self.x_train_raw.shape().0;
         if !self.has_training_data {
             return Err(Failed::fit(
                 "a loaded model is inference-only and does not contain training data",
             ));
         }
-        let sup = self.settings.supervised();
-        let rows = self.x_train_raw.shape().0;
         if rows != self.y_train.shape() {
-            return Err(Failed::because(
-                FailedError::ParametersError,
-                "training feature and target row counts must match",
-            ));
-        }
-        if sup.number_of_folds < 2 || sup.number_of_folds > rows {
-            return Err(Failed::because(
-                FailedError::ParametersError,
-                &format!(
-                    "number of folds must be between 2 and the number of training rows ({rows})"
-                ),
-            ));
+            return Err(invalid("training feature and target row counts must match"));
         }
         let algorithms = algorithm.map_or_else(
             || A::all_algorithms(&self.settings),
             |candidate| vec![candidate],
         );
         if algorithms.is_empty() {
-            return Err(Failed::because(
-                FailedError::ParametersError,
-                "no algorithms are selected for training",
-            ));
-        }
-        // Build the complete next run before replacing any fitted state.
-        let mut preprocessor = Preprocessor::new();
-        let metric = A::cross_validation_metric(&self.settings)
-            .map_err(|err| Failed::because(FailedError::ParametersError, &err.to_string()))?;
-        let mut comparison = if let Some(metric) = metric {
-            self.compare_on_shared_folds(algorithms, metric)?
-        } else {
-            if !sup.preprocessing.is_empty() {
-                return Err(Failed::fit(
-                    "this algorithm must implement shared cross-validation to use preprocessing",
-                ));
-            }
-            algorithms
-                .into_iter()
-                .map(|alg| {
-                    alg.cross_validate_model(&self.x_train_raw, &self.y_train, &self.settings)
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        Self::sort(&mut comparison, sup.sort_by);
-        if metric.is_some()
-            && let Some(best) = comparison.first_mut()
-        {
-            let x_train = preprocessor
-                .fit_transform(self.x_train_raw.clone(), &sup.preprocessing)
-                .map_err(|err| Self::preprocessing_failed(&err))?;
-            let start = Instant::now();
-            best.algorithm =
-                best.algorithm
-                    .fit_for_cross_validation(&x_train, &self.y_train, &self.settings)?;
-            best.duration += start.elapsed();
+            return Err(invalid("no algorithms are selected for training"));
         }
 
-        self.comparison_metric = Some(sup.sort_by);
+        let sup = self.settings.supervised();
+        let metric =
+            A::cross_validation_metric(&self.settings).map_err(|err| invalid(&err.to_string()))?;
+        let probability_metric = sup.sort_by.uses_probabilities();
+        let shared = metric.is_some() || probability_metric;
+        let splits = self.training_splits(shared, explicit_splits, rows)?;
+        let settings = self.settings.training_settings();
+        let mut candidates: Vec<_> = algorithms
+            .into_iter()
+            .map(|algorithm| {
+                let parameters = algorithm
+                    .parameter_key()
+                    .and_then(|key| settings.as_ref()?.get(key))
+                    .filter(|value| !value.is_null())
+                    .cloned();
+                let status = if probability_metric && !algorithm.supports_probabilities() {
+                    CandidateStatus::Skipped("class probabilities are unavailable".to_string())
+                } else {
+                    CandidateStatus::Completed
+                };
+                let entry = LeaderboardEntry {
+                    algorithm: algorithm.candidate_name(),
+                    parameters,
+                    fit_time: Duration::ZERO,
+                    folds: Vec::new(),
+                    status,
+                };
+                (entry, Some(algorithm))
+            })
+            .collect();
+        if shared {
+            self.compare_on_shared_folds(&mut candidates, &splits, metric)?;
+        } else {
+            self.compare_custom_candidates(&mut candidates);
+        }
+        candidates.sort_by(|(a, _), (b, _)| rank_entries(a, b, sup.sort_by));
+
+        let mut preprocessor = Preprocessor::new();
+        let fitted_algorithm = self.refit_candidate(&mut candidates, &mut preprocessor, shared)?;
+        let fit_requested = matches!(sup.final_model_approach, FinalAlgorithm::Best);
+        if fitted_algorithm.is_none()
+            && (fit_requested
+                || candidates
+                    .iter()
+                    .all(|(entry, _)| entry.status != CandidateStatus::Completed))
+        {
+            let reasons = candidates
+                .iter()
+                .filter_map(|(entry, _)| match &entry.status {
+                    CandidateStatus::Completed => None,
+                    CandidateStatus::Failed(reason) | CandidateStatus::Skipped(reason) => {
+                        Some(format!("{}: {reason}", entry.algorithm))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(Failed::fit(&format!("no candidate succeeded: {reasons}")));
+        }
+        // A failed final fit can change the order of successful candidates.
+        candidates.sort_by(|(a, _), (b, _)| rank_entries(a, b, sup.sort_by));
+        let selected = fitted_algorithm.as_ref().map(|_| 0);
+
+        self.probability_classes = fitted_algorithm
+            .as_ref()
+            .filter(|algorithm| algorithm.supports_probabilities())
+            .map_or_else(Vec::new, |_| A::class_labels(&self.y_train));
+        self.artifact_settings.clone_from(&settings);
+        if let Some(key) = fitted_algorithm.as_ref().and_then(Algorithm::parameter_key)
+            && let Some(configuration) = self
+                .artifact_settings
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+        {
+            // A rejected candidate can have invalid parameters. The inference
+            // artifact only needs the configuration of the fitted estimator.
+            configuration.retain(|field, _| !field.ends_with("_settings") || field == key);
+        }
         self.preprocessor = preprocessor;
-        self.comparison = comparison;
+        self.fitted_algorithm = fitted_algorithm;
+        self.leaderboard = Some(Leaderboard {
+            metric: sup.sort_by,
+            splits,
+            entries: candidates.into_iter().map(|(entry, _)| entry).collect(),
+            selected,
+            settings,
+        });
         Ok(())
+    }
+
+    fn training_splits(
+        &self,
+        shared: bool,
+        explicit: Option<&[ValidationSplit]>,
+        rows: usize,
+    ) -> Result<Vec<ValidationSplit>, Failed> {
+        let sup = self.settings.supervised();
+        if !shared && (explicit.is_some() || !sup.preprocessing.is_empty()) {
+            return Err(Failed::fit(
+                "this algorithm must implement shared cross-validation to use custom splits or preprocessing",
+            ));
+        }
+        if let Some(splits) = explicit {
+            validate_splits(splits, rows)?;
+            return Ok(splits.to_vec());
+        }
+        if sup.number_of_folds < 2 || sup.number_of_folds > rows {
+            return Err(invalid(&format!(
+                "number of folds must be between 2 and the number of training rows ({rows})"
+            )));
+        }
+        if !shared {
+            return Ok(Vec::new());
+        }
+        Ok(A::validation_splits(&self.y_train, sup).unwrap_or_else(|| {
+            sup.get_kfolds()
+                .split(&self.x_train_raw)
+                .map(|(train, validation)| ValidationSplit { train, validation })
+                .collect()
+        }))
     }
 
     fn compare_on_shared_folds(
         &self,
-        algorithms: Vec<A>,
-        metric: fn(&OutputArray, &OutputArray) -> f64,
-    ) -> Result<Vec<ComparisonEntry<A>>, Failed> {
+        candidates: &mut [Candidate<A>],
+        splits: &[ValidationSplit],
+        label_metric: Option<LabelMetric<OutputArray>>,
+    ) -> Result<(), Failed> {
         let sup = self.settings.supervised();
-        let kfold = sup.get_kfolds();
-        let mut comparison: Vec<_> = algorithms
-            .into_iter()
-            .map(|algorithm| ComparisonEntry {
-                algorithm,
-                result: CrossValidationResult {
-                    train_score: Vec::with_capacity(kfold.n_splits),
-                    test_score: Vec::with_capacity(kfold.n_splits),
-                },
-                duration: Duration::ZERO,
-            })
-            .collect();
+        let global_classes = A::class_labels(&self.y_train);
+        if sup.sort_by == Metric::RocAuc && global_classes.len() != 2 {
+            return Err(invalid("ROC AUC requires exactly two classes"));
+        }
+        for (index, split) in splits.iter().enumerate() {
+            let fold = index + 1;
+            let train_y = self.y_train.take(&split.train);
+            let validation_y = self.y_train.take(&split.validation);
+            let classes = A::class_labels(&train_y);
+            if sup.sort_by.uses_probabilities() && classes.len() != global_classes.len() {
+                return Err(invalid(&format!(
+                    "split {fold} must include every class in training to score probabilities"
+                )));
+            }
+            if sup.sort_by == Metric::RocAuc && A::class_labels(&validation_y).len() != 2 {
+                return Err(invalid(&format!(
+                    "split {fold} must include both classes in validation for ROC AUC; use fewer folds or supply explicit splits"
+                )));
+            }
 
-        for (fold, (train, validation)) in kfold.split(&self.x_train_raw).enumerate() {
             let mut preprocessor = Preprocessor::new();
             let train_x = preprocessor
-                .fit_transform(self.x_train_raw.take(&train, 0), &sup.preprocessing)
-                .map_err(|err| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        &format!("fold {} preprocessing fit: {err}", fold + 1),
-                    )
-                })?;
+                .fit_transform(self.x_train_raw.take(&split.train, 0), &sup.preprocessing)
+                .map_err(|err| invalid(&format!("fold {fold} preprocessing fit: {err}")))?;
             let validation_x = preprocessor
-                .preprocess(self.x_train_raw.take(&validation, 0))
+                .preprocess(self.x_train_raw.take(&split.validation, 0))
                 .map_err(|err| {
-                    Failed::fit(&format!(
-                        "fold {} validation preprocessing: {err}",
-                        fold + 1
-                    ))
+                    Failed::fit(&format!("fold {fold} validation preprocessing: {err}"))
                 })?;
-            let train_y = self.y_train.take(&train);
-            let validation_y = self.y_train.take(&validation);
-            for entry in &mut comparison {
+            for (entry, algorithm) in candidates
+                .iter_mut()
+                .filter(|(entry, _)| entry.status == CandidateStatus::Completed)
+            {
+                let algorithm = algorithm.as_ref().expect("unfitted candidate is available");
                 let start = Instant::now();
-                let fitted =
-                    entry
-                        .algorithm
-                        .fit_for_cross_validation(&train_x, &train_y, &self.settings)?;
-                entry
-                    .result
-                    .train_score
-                    .push(metric(&train_y, &fitted.predict(&train_x)?));
-                entry
-                    .result
-                    .test_score
-                    .push(metric(&validation_y, &fitted.predict(&validation_x)?));
-                entry.duration += start.elapsed();
+                let fitted = algorithm.fit_for_cross_validation(&train_x, &train_y, &self.settings);
+                entry.fit_time += start.elapsed();
+                let result = fitted.and_then(|fitted| {
+                    let score = |x: &InputArray, y: &OutputArray| {
+                        if sup.sort_by == Metric::RSquared
+                            && y.iterator(0).all(|label| label == y.get(0))
+                        {
+                            return Ok(None);
+                        }
+                        let score = label_metric.map_or_else(
+                            || fitted.score_probabilities(x, y, &classes, sup.sort_by),
+                            |metric| fitted.predict(x).map(|values| metric(y, &values)),
+                        )?;
+                        if !score.is_finite() {
+                            return Err(Failed::fit("metric returned a non-finite score"));
+                        }
+                        Ok(Some(score))
+                    };
+                    Ok(FoldScore {
+                        train: score(&train_x, &train_y)?,
+                        validation: score(&validation_x, &validation_y)?,
+                    })
+                });
+                match result {
+                    Ok(score) => entry.folds.push(score),
+                    Err(err) => {
+                        entry.status = CandidateStatus::Failed(format!("fold {fold}: {err}"));
+                    }
+                }
             }
         }
-        Ok(comparison)
+        Ok(())
+    }
+
+    fn compare_custom_candidates(&self, candidates: &mut [Candidate<A>]) {
+        for (entry, algorithm) in candidates {
+            let unfitted = algorithm.take().expect("unfitted candidate is available");
+            match unfitted.cross_validate_model(&self.x_train_raw, &self.y_train, &self.settings) {
+                Ok(result) => {
+                    entry.fit_time = result.duration;
+                    entry.folds = result
+                        .result
+                        .train_score
+                        .into_iter()
+                        .zip(result.result.test_score)
+                        .map(|(train, validation)| FoldScore {
+                            train: train.is_finite().then_some(train),
+                            validation: validation.is_finite().then_some(validation),
+                        })
+                        .collect();
+                    if entry.folds.is_empty()
+                        || !entry
+                            .folds
+                            .iter()
+                            .all(|score| score.train.is_some() && score.validation.is_some())
+                    {
+                        entry.status = CandidateStatus::Failed(
+                            "validation did not return finite scores".to_string(),
+                        );
+                    }
+                    *algorithm = Some(result.algorithm);
+                }
+                Err(err) => entry.status = CandidateStatus::Failed(err.to_string()),
+            }
+        }
+    }
+
+    fn refit_candidate(
+        &self,
+        candidates: &mut [Candidate<A>],
+        preprocessor: &mut Preprocessor<A::Input, InputArray>,
+        shared: bool,
+    ) -> Result<Option<A>, Failed> {
+        let sup = self.settings.supervised();
+        if !matches!(sup.final_model_approach, FinalAlgorithm::Best)
+            || candidates
+                .iter()
+                .all(|(entry, _)| entry.status != CandidateStatus::Completed)
+        {
+            return Ok(None);
+        }
+        let x_train = if shared {
+            Some(
+                preprocessor
+                    .fit_transform(self.x_train_raw.clone(), &sup.preprocessing)
+                    .map_err(|err| invalid(&err.to_string()))?,
+            )
+        } else {
+            None
+        };
+        for (entry, algorithm) in candidates
+            .iter_mut()
+            .filter(|(entry, _)| entry.status == CandidateStatus::Completed)
+        {
+            let candidate = algorithm.take().expect("completed candidate is available");
+            let Some(x_train) = &x_train else {
+                return Ok(Some(candidate));
+            };
+            let start = Instant::now();
+            let fitted = candidate.fit_for_cross_validation(x_train, &self.y_train, &self.settings);
+            entry.fit_time += start.elapsed();
+            match fitted {
+                Ok(fitted) => return Ok(Some(fitted)),
+                Err(err) => entry.status = CandidateStatus::Failed(format!("final fit: {err}")),
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn into_validated_candidate(self) -> Result<(CrossValidationResult, A), Failed> {
+        let fitted = self
+            .fitted_algorithm
+            .ok_or_else(|| Failed::fit("final estimator is unavailable"))?;
+        let report = self
+            .leaderboard
+            .ok_or_else(|| Failed::fit("validation results are unavailable"))?;
+        let result = CrossValidationResult {
+            train_score: report.entries[0]
+                .folds
+                .iter()
+                .map(|fold| fold.train.unwrap_or(f64::NAN))
+                .collect(),
+            test_score: report.entries[0]
+                .folds
+                .iter()
+                .map(|fold| fold.validation.unwrap_or(f64::NAN))
+                .collect(),
+        };
+        Ok((result, fitted))
     }
 
     /// Predict using the selected estimator and its fitted preprocessing.
@@ -438,6 +788,13 @@ where
     /// prediction fails.
     pub fn predict(&self, x: InputArray) -> ModelResult<OutputArray> {
         let algorithm = self.inference_algorithm()?;
+        let x = self.prepare_inference(x)?;
+        algorithm
+            .predict(&x)
+            .map_err(|err| ModelError::Inference(err.to_string()))
+    }
+
+    pub(super) fn prepare_inference(&self, x: InputArray) -> ModelResult<InputArray> {
         let actual = x.shape().1;
         let expected = self.input_columns;
         if actual != expected {
@@ -445,10 +802,7 @@ where
                 "expected {expected} feature columns, received {actual}"
             )));
         }
-        let x = self.preprocessor.preprocess(x)?;
-        algorithm
-            .predict(&x)
-            .map_err(|e| ModelError::Inference(e.to_string()))
+        self.preprocessor.preprocess(x)
     }
 
     /// Save the selected estimator, fitted preprocessing, and input column count
@@ -509,6 +863,7 @@ where
     where
         P: AsRef<Path>,
         A: Serialize,
+        A::Output: Serialize,
         S: Serialize,
         Preprocessor<A::Input, InputArray>: Serialize,
     {
@@ -519,10 +874,19 @@ where
             return Err(PersistenceError::UnsupportedAlgorithm(reason));
         }
 
+        let current;
+        let settings = if let Some(settings) = &self.artifact_settings {
+            settings
+        } else {
+            current = serde_json::to_value(&self.settings)
+                .map_err(|err| PersistenceError::Encode(err.to_string()))?;
+            &current
+        };
         let artifact = ModelArtifactRef {
             header: ArtifactHeader::new(MODEL_FORMAT),
             input_columns: self.input_columns,
-            settings: &self.settings,
+            settings,
+            classes: &self.probability_classes,
             algorithm,
             preprocessor: &self.preprocessor,
         };
@@ -546,6 +910,7 @@ where
     where
         P: AsRef<Path>,
         A: DeserializeOwned,
+        A::Output: DeserializeOwned,
         S: DeserializeOwned,
         Preprocessor<A::Input, InputArray>: DeserializeOwned,
     {
@@ -559,58 +924,47 @@ where
             )
         })?;
         A::validate_persisted(algorithm_value).map_err(PersistenceError::InvalidFormat)?;
+        A::validate_probability_labels(algorithm_value, encoded_value.get("classes"))
+            .map_err(PersistenceError::InvalidFormat)?;
         Preprocessor::<A::Input, InputArray>::validate_persisted(preprocessor_value)
             .map_err(PersistenceError::InvalidFormat)?;
-        let artifact: ModelArtifact<A, S, Preprocessor<A::Input, InputArray>> =
+        let artifact_settings = encoded_value.get("settings").cloned();
+        let artifact: ModelArtifact<A, S, Preprocessor<A::Input, InputArray>, A::Output> =
             serde_json::from_value(encoded_value)
                 .map_err(|err| PersistenceError::Decode(err.to_string()))?;
+        let classes = artifact.classes.unwrap_or_default();
+        if artifact.algorithm.supports_probabilities() && classes.is_empty() {
+            return Err(PersistenceError::InvalidFormat(
+                "invalid probability class order".to_string(),
+            ));
+        }
         let empty_features = InputArray::zeros(0, 0);
         Ok(Self {
             settings: artifact.settings,
             input_columns: artifact.input_columns,
             x_train_raw: empty_features,
             y_train: OutputArray::zeros(0),
-            comparison: Vec::new(),
-            comparison_metric: None,
+            leaderboard: None,
             preprocessor: artifact.preprocessor,
-            restored_algorithm: Some(artifact.algorithm),
+            fitted_algorithm: Some(artifact.algorithm),
+            probability_classes: classes,
+            artifact_settings,
             has_training_data: false,
         })
     }
 
-    fn inference_algorithm(&self) -> ModelResult<&A> {
-        if !matches!(
-            self.settings.supervised().final_model_approach,
-            FinalAlgorithm::Best
-        ) {
-            return Err(ModelError::NotTrained);
-        }
-        self.restored_algorithm
-            .as_ref()
-            .or_else(|| self.comparison.first().map(|entry| &entry.algorithm))
-            .ok_or(ModelError::NotTrained)
+    pub(super) fn inference_algorithm(&self) -> ModelResult<&A> {
+        self.fitted_algorithm.as_ref().ok_or(ModelError::NotTrained)
     }
 
-    fn sort(comparison: &mut [ComparisonEntry<A>], sort_by: Metric) {
-        comparison.sort_by(|a, b| {
-            a.result
-                .mean_test_score()
-                .partial_cmp(&b.result.mean_test_score())
-                .unwrap_or(Equal)
-        });
-        if matches!(sort_by, Metric::RSquared | Metric::Accuracy) {
-            comparison.reverse();
-        }
-    }
-
-    fn preprocessing_failed(err: &SettingsError) -> Failed {
-        Failed::because(FailedError::ParametersError, &err.to_string())
+    pub(super) fn probability_classes(&self) -> &[A::Output] {
+        &self.probability_classes
     }
 }
 
 impl<A, S, InputArray, OutputArray> Display for SupervisedModel<A, S, InputArray, OutputArray>
 where
-    A: Algorithm<S, InputArray = InputArray, OutputArray = OutputArray> + Display,
+    A: Algorithm<S, InputArray = InputArray, OutputArray = OutputArray>,
     S: SupervisedLearningSettings,
     InputArray: Clone
         + Array<A::Input, (usize, usize)>
@@ -623,34 +977,42 @@ where
 {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let metric = self
-            .comparison_metric
-            .unwrap_or(self.settings.supervised().sort_by);
+            .leaderboard
+            .as_ref()
+            .map_or(self.settings.supervised().sort_by, |report| report.metric);
         let mut table = Table::new();
         table.load_preset(UTF8_FULL);
         table.apply_modifier(UTF8_SOLID_INNER_BORDERS);
         table.set_header(vec![
             Cell::new("Model").add_attribute(Attribute::Bold),
-            Cell::new("Time").add_attribute(Attribute::Bold),
+            Cell::new("Fit time").add_attribute(Attribute::Bold),
             Cell::new(format!("Training {metric}")).add_attribute(Attribute::Bold),
             Cell::new(format!("Testing {metric}")).add_attribute(Attribute::Bold),
+            Cell::new("Status").add_attribute(Attribute::Bold),
         ]);
 
-        for entry in &self.comparison {
-            let mut row = Vec::new();
-            row.push(entry.algorithm.to_string());
-            row.push(format_duration(entry.duration).to_string());
-            let decider = f64::midpoint(
-                entry.result.mean_train_score(),
-                entry.result.mean_test_score(),
-            )
-            .abs();
-            if (0.01..1000.0).contains(&decider) {
-                row.push(format!("{:.2}", entry.result.mean_train_score()));
-                row.push(format!("{:.2}", entry.result.mean_test_score()));
-            } else {
-                row.push(format!("{:.3e}", entry.result.mean_train_score()));
-                row.push(format!("{:.3e}", entry.result.mean_test_score()));
+        for entry in self.leaderboard.iter().flat_map(|report| &report.entries) {
+            let mut row = vec![
+                entry.algorithm.clone(),
+                format_duration(entry.fit_time).to_string(),
+            ];
+            for score in [entry.mean_training_score(), entry.mean_validation_score()] {
+                row.push(score.map_or_else(String::new, |score| {
+                    if (0.01..1000.0).contains(&score.abs()) {
+                        format!("{score:.2}")
+                    } else {
+                        format!("{score:.3e}")
+                    }
+                }));
             }
+            row.push(match &entry.status {
+                CandidateStatus::Failed(reason) => format!("Failed: {reason}"),
+                CandidateStatus::Skipped(reason) => format!("Skipped: {reason}"),
+                CandidateStatus::Completed if entry.mean_validation_score().is_none() => {
+                    "Score unavailable".to_string()
+                }
+                CandidateStatus::Completed => String::new(),
+            });
             table.add_row(row);
         }
 
@@ -684,7 +1046,11 @@ mod tests {
 
         // The two training-fold means are 1 and 12. Imputing the held-out
         // NaN with 12 gives one error of 12 across three validation rows.
-        let mut scores = model.comparison[0].result.test_score.clone();
+        let mut scores: Vec<_> = model.leaderboard().unwrap().entries[0]
+            .folds
+            .iter()
+            .filter_map(|fold| fold.validation)
+            .collect();
         scores.sort_by(f64::total_cmp);
         assert_eq!(scores.len(), 2);
         assert!((scores[0] - 1.0 / 3.0).abs() < 1e-10);
@@ -708,15 +1074,24 @@ mod tests {
             .sorted_by(Metric::MeanAbsoluteError);
         let metric = settings.get_metric().unwrap();
         let model = RegressionModel::new(features, targets, settings);
-        let entries = model
-            .compare_on_shared_folds(
-                vec![
-                    RegressionAlgorithm::default_linear(),
-                    RegressionAlgorithm::default_linear(),
-                ],
-                metric,
+        let linear_candidate = || {
+            (
+                super::LeaderboardEntry {
+                    algorithm: "Linear Regressor".to_string(),
+                    parameters: None,
+                    fit_time: super::Duration::ZERO,
+                    folds: Vec::new(),
+                    status: super::CandidateStatus::Completed,
+                },
+                Some(RegressionAlgorithm::default_linear()),
             )
+        };
+        let mut candidates = [linear_candidate(), linear_candidate()];
+        let splits = model.training_splits(true, None, 6).unwrap();
+        model
+            .compare_on_shared_folds(&mut candidates, &splits, Some(metric))
             .unwrap();
-        assert_eq!(entries[0].result.test_score, entries[1].result.test_score);
+        assert_eq!(candidates[0].0.folds, candidates[1].0.folds);
+        assert_eq!(candidates[0].0.folds.len(), 2);
     }
 }

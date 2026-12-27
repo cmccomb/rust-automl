@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use automl::algorithms::RegressionAlgorithm;
 use automl::settings::{
     BernoulliNBParameters, CategoricalNBParameters, ClusteringAlgorithmName, ClusteringSettings,
-    ColumnSelector, ImputeParams, ImputeStrategy, KNNParameters, Kernel, MultinomialNBParameters,
-    PreprocessingPipeline, PreprocessingStep, RandomForestClassifierParameters, RegressionSettings,
-    SVCParameters, SVRParameters, ScaleParams, ScaleStrategy, StandardizeParams,
+    ColumnSelector, ExtraTreesClassifierParameters, ImputeParams, ImputeStrategy, KNNParameters,
+    Kernel, MultinomialNBParameters, PreprocessingPipeline, PreprocessingStep,
+    RandomForestClassifierParameters, RegressionSettings, SVCParameters, SVRParameters,
+    ScaleParams, ScaleStrategy, StandardizeParams,
 };
 use automl::{
     ClassificationAlgorithm, ClassificationModel, ClassificationSettings, ClusteringModel,
@@ -382,17 +383,13 @@ fn supported_regressors_round_trip_through_files() {
 }
 
 #[test]
-fn lasso_rejects_an_interceptless_fit_before_prediction() {
+fn interceptless_lasso_round_trips() {
     use automl::settings::LassoParameters;
-    let (features, targets) = regression_testing_data();
-    let settings = Settings::default()
-        .with_number_of_folds(4)
-        .with_lasso_settings(LassoParameters::default().with_fit_intercept(false));
-    let mut model = Model::new(features, targets, settings);
-    let error = model
-        .train_with_algorithm(Algorithm::default_lasso())
-        .unwrap_err();
-    assert!(error.to_string().contains("lasso requires an intercept"));
+    round_trip_settings(
+        Settings::default()
+            .with_lasso_settings(LassoParameters::default().with_fit_intercept(false))
+            .only(&Algorithm::default_lasso()),
+    );
 }
 
 #[test]
@@ -743,6 +740,9 @@ fn classifier_settings() -> ClassificationSettings {
         .with_random_forest_classifier_settings(
             RandomForestClassifierParameters::default().with_n_trees(12),
         )
+        .with_extra_trees_classifier_settings(
+            ExtraTreesClassifierParameters::default().with_n_trees(12),
+        )
         .with_bernoulli_nb_settings(
             BernoulliNBParameters::default()
                 .with_alpha(0.0)
@@ -793,10 +793,76 @@ fn assert_classifier_round_trip(
 #[test]
 fn every_classifier_round_trips_including_unsmoothed_bernoulli() {
     let algorithms = ClassifierAlgorithm::all_algorithms(&classifier_settings());
-    assert_eq!(algorithms.len(), 9);
+    assert_eq!(algorithms.len(), 10);
     for algorithm in algorithms {
         assert_classifier_round_trip(algorithm, classifier_settings());
     }
+}
+
+#[test]
+fn class_probabilities_and_label_order_round_trip() {
+    use automl::settings::Metric;
+    for candidate in [
+        ClassifierAlgorithm::default_decision_tree_classifier(),
+        ClassifierAlgorithm::default_knn_classifier(),
+        ClassifierAlgorithm::default_random_forest_classifier(),
+        ClassifierAlgorithm::default_extra_trees_classifier(),
+    ] {
+        let (features, labels) = classifier_data();
+        let settings = classifier_settings()
+            .sorted_by(Metric::LogLoss)
+            .add_step(PreprocessingStep::Standardize(StandardizeParams::default()));
+        let mut model = Classifier::new(features.clone(), labels, settings);
+        model.train_with_algorithm(candidate).unwrap();
+        let expected = model.predict_proba(features.clone()).unwrap();
+        assert_eq!(expected.classes, [11, 32, 77]);
+        let path = TempModelFile::new("class-probabilities");
+        model.settings = ClassificationSettings::default().sorted_by(Metric::Accuracy);
+        model.save(&path.0).unwrap();
+        let mut loaded = Classifier::load(&path.0).unwrap();
+        assert_eq!(expected, loaded.predict_proba(features).unwrap());
+        loaded.settings = ClassificationSettings::default().sorted_by(Metric::BalancedAccuracy);
+        loaded.save(&path.0).unwrap();
+
+        let mut artifact: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path.0).unwrap()).unwrap();
+        assert_eq!(artifact["settings"]["supervised"]["sort_by"], "LogLoss");
+        artifact["classes"] = serde_json::json!([11, 32, 78]);
+        fs::write(&path.0, serde_json::to_vec(&artifact).unwrap()).unwrap();
+        assert!(matches!(
+            Classifier::load(&path.0),
+            Err(PersistenceError::InvalidFormat(_))
+        ));
+    }
+}
+
+#[test]
+fn a_classifier_can_be_saved_when_another_candidate_has_invalid_parameters() {
+    use automl::settings::LogisticRegressionParameters;
+    let (features, labels) = classifier_data();
+    let settings = classifier_settings().with_logistic_regression_settings(
+        LogisticRegressionParameters::default().with_alpha(f64::INFINITY),
+    );
+    let mut model = Classifier::new(features.clone(), labels, settings);
+    model.train().unwrap();
+    let report = model.leaderboard().unwrap();
+    let logistic = report
+        .entries
+        .iter()
+        .find(|entry| entry.algorithm == "Logistic Regression")
+        .unwrap();
+    assert!(matches!(
+        logistic.status,
+        automl::CandidateStatus::Failed(_)
+    ));
+
+    let path = TempModelFile::new("classifier-with-failed-candidate");
+    model.save(&path.0).unwrap();
+    let restored = Classifier::load(&path.0).unwrap();
+    assert_eq!(
+        model.predict(features.clone()).unwrap(),
+        restored.predict(features).unwrap()
+    );
 }
 
 #[test]

@@ -109,3 +109,32 @@ let caret_like = PreprocessingPipeline::new()
         selector: ColumnSelector::All,
     }));
 ```
+
+## Cross-validation and model selection
+
+Classification uses stratified folds by default. `with_validation_seed(seed)`
+shuffles reproducibly while retaining class proportions. Regression uses the
+same seed setting for shuffled K-fold validation. Set each estimator's seed
+independently to reproduce randomized fits.
+
+Use `ValidationSplit { train, validation }` with `train_with_splits` to supply
+indices into the training table. A split requires nonempty, disjoint row sets
+and rejects duplicate or out-of-range indices. The same split applies to all
+candidates. Supply only earlier observations in each training window for
+forward validation, or keep every occurrence of a group on one side. The
+selected estimator refits on all supplied rows. Keep any independent test set
+outside those rows.
+
+`leaderboard()` provides the actual shared splits, the metric and configuration,
+each candidate's fold scores and cumulative fit time, and the selected row.
+A candidate that fails stays visible with the fold or refit error. R² is
+undefined on folds with constant targets. Such scores are absent from the
+report, and candidates are ranked on the mean of their defined validation
+scores. Ties and runs without a defined score use candidate order.
+
+Classification can rank by accuracy, balanced accuracy, log loss, or binary
+ROC AUC. Probability metrics skip estimators without probability predictions
+and require every class in every training split. Binary ROC AUC also requires
+both classes in every validation split and treats the larger label as
+positive. Probability columns are ordered by ascending class label, including
+after save and load.

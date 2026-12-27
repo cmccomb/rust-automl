@@ -96,38 +96,52 @@ fn preprocessing_failure_preserves_previous_model() {
 }
 
 #[test]
-fn later_algorithm_failure_preserves_previous_model_and_scores() {
+fn failed_candidate_leaves_successful_candidates_available() {
     let mut model = trained_linear();
-    let before_prediction = model.predict(query()).unwrap();
-    let before_table = format!("{model}");
-    // Linear and ridge regression succeed, then lasso fails. Neither the new linear model
-    // nor its fitted scaler should replace the previous successful run.
     model.settings = Settings::default()
         .with_lasso_settings(LassoParameters::default().with_alpha(-1.0))
         .add_step(PreprocessingStep::Standardize(StandardizeParams::default()))
         .sorted_by(Metric::MeanAbsoluteError);
+    model.train().unwrap();
+    let report = model.leaderboard().unwrap();
+    assert_eq!(report.metric, Metric::MeanAbsoluteError);
+    let selected = report.selected.unwrap();
+    assert_eq!(
+        report.entries[selected].status,
+        automl::CandidateStatus::Completed
+    );
+    let lasso = report
+        .entries
+        .iter()
+        .find(|entry| entry.algorithm.eq_ignore_ascii_case("lasso regressor"))
+        .unwrap();
+    assert!(matches!(lasso.status, automl::CandidateStatus::Failed(_)));
+    assert!(model.predict(query()).is_ok());
+}
 
+#[test]
+fn failed_retraining_with_only_failed_candidate_preserves_previous_run() {
+    let mut model = trained_linear();
+    let before_prediction = model.predict(query()).unwrap();
+    let before_report = model.leaderboard().unwrap().clone();
+    model.settings = Settings::default()
+        .with_lasso_settings(LassoParameters::default().with_alpha(-1.0))
+        .only(&RegressionAlgorithm::default_lasso());
     assert!(model.train().is_err());
     assert_eq!(model.predict(query()).unwrap(), before_prediction);
-    assert_eq!(format!("{model}"), before_table);
-
-    model.settings = linear_settings();
-    model.train().unwrap();
-    assert_eq!(format!("{model}").matches("Linear Regressor").count(), 1);
+    assert_eq!(model.leaderboard(), Some(&before_report));
 }
 
 #[test]
 fn failed_initial_training_does_not_expose_partial_models() {
     let (x, y) = data();
-    let mut model = Regressor::new(
-        x,
-        y,
-        Settings::default().with_lasso_settings(LassoParameters::default().with_alpha(-1.0)),
-    );
-
+    let settings = Settings::default()
+        .with_lasso_settings(LassoParameters::default().with_alpha(-1.0))
+        .only(&RegressionAlgorithm::default_lasso());
+    let mut model = Regressor::new(x, y, settings);
     assert!(model.train().is_err());
     assert_eq!(model.predict(query()).unwrap_err(), ModelError::NotTrained);
-    assert!(!format!("{model}").contains("Linear Regressor"));
+    assert!(model.leaderboard().is_none());
 }
 
 #[test]
@@ -172,4 +186,143 @@ fn invalid_fold_counts_return_errors_without_damaging_model() {
         assert_eq!(format!("{model}"), before_table);
         assert_eq!(model.predict(query()).unwrap(), before_prediction);
     }
+}
+
+#[test]
+fn supplied_splits_are_shared_and_invalid_splits_preserve_the_report() {
+    use automl::ValidationSplit;
+    let mut model = trained_linear();
+    let splits = [
+        ValidationSplit {
+            train: vec![0, 1, 2],
+            validation: vec![3, 4],
+        },
+        ValidationSplit {
+            train: vec![0, 1, 2, 3, 4],
+            validation: vec![5],
+        },
+    ];
+    model.settings = linear_settings()
+        .with_number_of_folds(0)
+        .sorted_by(Metric::MeanAbsoluteError);
+    model.train_with_splits(&splits).unwrap();
+    let report = model.leaderboard().unwrap().clone();
+    assert_eq!(report.splits, splits);
+    assert_eq!(report.entries[0].folds.len(), 2);
+    assert_eq!(report.selected, Some(0));
+    assert!(report.entries[0].parameters.is_some());
+
+    for invalid in [
+        ValidationSplit {
+            train: vec![],
+            validation: vec![0],
+        },
+        ValidationSplit {
+            train: vec![0, 0],
+            validation: vec![1],
+        },
+        ValidationSplit {
+            train: vec![0, 1],
+            validation: vec![1],
+        },
+        ValidationSplit {
+            train: vec![0, 1],
+            validation: vec![usize::MAX],
+        },
+    ] {
+        let error = model.train_with_splits(&[invalid]).unwrap_err();
+        assert_eq!(error.error(), FailedError::ParametersError);
+        assert_eq!(model.leaderboard(), Some(&report));
+    }
+}
+
+#[test]
+fn stratified_classification_splits_are_seeded_and_balanced() {
+    use automl::ClassificationAlgorithm;
+
+    let rows: Vec<_> = (0_u32..24).map(|row| vec![f64::from(row)]).collect();
+    let labels: Vec<_> = (0_u32..24)
+        .map(|row| if row < 20 { 5 } else { 97 })
+        .collect();
+    let x = DenseMatrix::from_2d_vec(&rows).unwrap();
+    let settings = ClassificationSettings::default()
+        .with_number_of_folds(4)
+        .with_validation_seed(17)
+        .sorted_by(Metric::RocAuc);
+    let mut model = ClassificationModel::new(x, labels.clone(), settings);
+    let train = |model: &mut ClassificationModel<f64, u32, DenseMatrix<f64>, Vec<u32>>| {
+        model
+            .train_with_algorithm(ClassificationAlgorithm::default_decision_tree_classifier())
+            .unwrap();
+        model.leaderboard().unwrap().splits.clone()
+    };
+    let first = train(&mut model);
+    assert_eq!(first, train(&mut model));
+    for split in &first {
+        assert_eq!(split.validation.len(), 6);
+        assert_eq!(
+            split
+                .validation
+                .iter()
+                .filter(|&&row| labels[row] == 97)
+                .count(),
+            1
+        );
+    }
+    model.settings = model.settings.clone().with_validation_seed(19);
+    assert_ne!(first, train(&mut model));
+}
+
+#[test]
+fn probability_comparison_skips_candidates_without_probabilities() {
+    use automl::{CandidateStatus, ClassificationAlgorithm, ValidationSplit};
+    let rows: Vec<_> = (0_u32..24).map(|row| vec![f64::from(row)]).collect();
+    let labels: Vec<_> = (0_u32..24)
+        .map(|row| if row < 12 { 4_u32 } else { 9 })
+        .collect();
+    let x = DenseMatrix::from_2d_vec(&rows).unwrap();
+    let settings = ClassificationSettings::default()
+        .with_number_of_folds(3)
+        .sorted_by(Metric::LogLoss);
+    let mut model = ClassificationModel::new(x.clone(), labels, settings);
+    model.train().unwrap();
+    let report = model.leaderboard().unwrap().clone();
+    assert!(report.entries.iter().any(|entry| {
+        entry.algorithm == "Logistic Regression"
+            && matches!(entry.status, CandidateStatus::Skipped(_))
+    }));
+    let scores: Vec<_> = report
+        .entries
+        .iter()
+        .filter_map(automl::LeaderboardEntry::mean_validation_score)
+        .collect();
+    assert!(scores.len() >= 2);
+    assert!(scores.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert_eq!(model.predict_proba(x).unwrap().classes, [4, 9]);
+
+    model.settings = model.settings.clone().sorted_by(Metric::RocAuc);
+    let bad = ValidationSplit {
+        train: vec![0, 1, 12, 13],
+        validation: vec![2, 3],
+    };
+    let err = model
+        .train_with_algorithm_and_splits(
+            ClassificationAlgorithm::default_decision_tree_classifier(),
+            &[bad],
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("both classes in validation"));
+    assert_eq!(model.leaderboard(), Some(&report));
+}
+
+#[test]
+fn disabled_final_fit_still_exposes_validation_scores() {
+    use automl::settings::FinalAlgorithm;
+    let mut model = trained_linear();
+    model.settings = linear_settings().with_final_model(FinalAlgorithm::None);
+    model.train().unwrap();
+    let report = model.leaderboard().unwrap();
+    assert!(report.entries[0].mean_validation_score().is_some());
+    assert_eq!(report.selected, None);
+    assert_eq!(model.predict(query()), Err(ModelError::NotTrained));
 }

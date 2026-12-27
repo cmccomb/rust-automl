@@ -1,10 +1,11 @@
 use super::{
     BernoulliNBParameters, CategoricalNBParameters, DecisionTreeClassifierParameters,
-    FinalAlgorithm, GaussianNBParameters, KNNParameters, LogisticRegressionParameters, Metric,
-    MultinomialNBParameters, PreprocessingPipeline, PreprocessingStep,
-    RandomForestClassifierParameters, SVCParameters, SettingsError, SupervisedSettings,
-    WithSupervisedSettings,
+    ExtraTreesClassifierParameters, FinalAlgorithm, GaussianNBParameters, KNNParameters,
+    LogisticRegressionParameters, Metric, MultinomialNBParameters, PreprocessingPipeline,
+    PreprocessingStep, RandomForestClassifierParameters, SVCParameters, SettingsError,
+    SupervisedSettings, WithSupervisedSettings,
 };
+use crate::metrics::balanced_accuracy;
 use crate::settings::macros::with_settings_methods;
 use smartcore::linalg::basic::arrays::Array1;
 use smartcore::metrics::accuracy;
@@ -12,6 +13,8 @@ use smartcore::model_selection::KFold;
 use smartcore::numbers::basenum::Number;
 
 /// Settings for classification models
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ClassificationSettings {
     /// Shared supervised settings
     pub(crate) supervised: SupervisedSettings,
@@ -21,6 +24,8 @@ pub struct ClassificationSettings {
     pub(crate) decision_tree_classifier_settings: Option<DecisionTreeClassifierParameters>,
     /// Optional settings for random forest classifier
     pub(crate) random_forest_classifier_settings: Option<RandomForestClassifierParameters>,
+    /// Optional settings for the Extra Trees classifier
+    pub(crate) extra_trees_classifier_settings: Option<ExtraTreesClassifierParameters>,
     /// Optional settings for logistic regression classifier
     pub(crate) logistic_regression_settings: Option<LogisticRegressionParameters<f64>>,
     /// Optional settings for Bernoulli naive Bayes classifier
@@ -45,6 +50,7 @@ impl Default for ClassificationSettings {
             knn_classifier_settings: Some(KNNParameters::default()),
             decision_tree_classifier_settings: Some(DecisionTreeClassifierParameters::default()),
             random_forest_classifier_settings: Some(RandomForestClassifierParameters::default()),
+            extra_trees_classifier_settings: None,
             logistic_regression_settings: Some(LogisticRegressionParameters::default()),
             bernoulli_nb_settings: None,
             gaussian_nb_settings: Some(GaussianNBParameters::default()),
@@ -56,7 +62,10 @@ impl Default for ClassificationSettings {
 }
 
 impl ClassificationSettings {
-    /// Retrieve the metric function for classification tasks.
+    /// Retrieve a metric that accepts class labels.
+    ///
+    /// Use [`Self::sorted_by`] and train a [`crate::ClassificationModel`] to
+    /// select candidates using log loss or ROC AUC.
     ///
     /// # Errors
     ///
@@ -70,6 +79,7 @@ impl ClassificationSettings {
     {
         match self.supervised.sort_by {
             Metric::Accuracy => Ok(accuracy),
+            Metric::BalancedAccuracy => Ok(balanced_accuracy),
             Metric::None => Err(SettingsError::MetricNotSet),
             m => Err(SettingsError::UnsupportedMetric(m)),
         }
@@ -82,6 +92,8 @@ impl ClassificationSettings {
         with_decision_tree_classifier_settings, decision_tree_classifier_settings, DecisionTreeClassifierParameters;
         /// Specify settings for random forest classifier
         with_random_forest_classifier_settings, random_forest_classifier_settings, RandomForestClassifierParameters;
+        /// Enable and configure the Extra Trees classifier
+        with_extra_trees_classifier_settings, extra_trees_classifier_settings, ExtraTreesClassifierParameters;
         /// Specify settings for logistic regression classifier
         with_logistic_regression_settings, logistic_regression_settings, LogisticRegressionParameters<f64>;
         /// Specify settings for support vector classifier
@@ -140,6 +152,24 @@ impl ClassificationSettings {
     #[must_use]
     pub fn shuffle_data(self, shuffle: bool) -> Self {
         <Self as WithSupervisedSettings>::shuffle_data(self, shuffle)
+    }
+
+    /// Enable shuffling and use the supplied seed when building validation splits.
+    ///
+    /// The seed controls row assignment. Configure random estimators separately.
+    #[must_use]
+    pub fn with_validation_seed(self, seed: u64) -> Self {
+        <Self as WithSupervisedSettings>::with_validation_seed(self, seed)
+    }
+
+    /// Preserve the class distribution across automatically generated folds.
+    ///
+    /// Stratification is enabled by default. This setting has no effect on
+    /// caller-supplied splits.
+    #[must_use]
+    pub const fn with_stratified_folds(mut self, stratified: bool) -> Self {
+        self.supervised.stratified = Some(stratified);
+        self
     }
 
     /// Enable or disable verbose logging.
@@ -201,7 +231,10 @@ impl ClassificationSettings {
         <Self as WithSupervisedSettings>::sorted_by(self, sort_by)
     }
 
-    /// Create a [`KFold`] configuration from these settings.
+    /// Create the unstratified [`KFold`] configuration from these settings.
+    ///
+    /// [`crate::ClassificationModel`] uses label-aware splits by default.
+    /// Use [`Self::with_stratified_folds`] to enable unstratified validation.
     ///
     /// # Examples
     /// ```
@@ -222,279 +255,5 @@ impl WithSupervisedSettings for ClassificationSettings {
 
     fn supervised_mut(&mut self) -> &mut SupervisedSettings {
         &mut self.supervised
-    }
-}
-
-mod serde_impls {
-    use super::{
-        BernoulliNBParameters, CategoricalNBParameters, ClassificationSettings,
-        DecisionTreeClassifierParameters, GaussianNBParameters, KNNParameters,
-        LogisticRegressionParameters, MultinomialNBParameters, RandomForestClassifierParameters,
-        SVCParameters, SupervisedSettings,
-    };
-    use serde::de::{self, MapAccess, Visitor};
-    use serde::ser::SerializeStruct;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::fmt;
-
-    impl Serialize for ClassificationSettings {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
-            let mut state = serializer.serialize_struct("ClassificationSettings", 10)?;
-            state.serialize_field("supervised", &self.supervised)?;
-            state.serialize_field("knn_classifier_settings", &self.knn_classifier_settings)?;
-            state.serialize_field(
-                "decision_tree_classifier_settings",
-                &self.decision_tree_classifier_settings,
-            )?;
-            state.serialize_field(
-                "random_forest_classifier_settings",
-                &self.random_forest_classifier_settings,
-            )?;
-            state.serialize_field(
-                "logistic_regression_settings",
-                &self.logistic_regression_settings,
-            )?;
-            state.serialize_field("bernoulli_nb_settings", &self.bernoulli_nb_settings)?;
-            state.serialize_field("gaussian_nb_settings", &self.gaussian_nb_settings)?;
-            state.serialize_field("categorical_nb_settings", &self.categorical_nb_settings)?;
-            state.serialize_field("multinomial_nb_settings", &self.multinomial_nb_settings)?;
-            state.serialize_field("svc_settings", &self.svc_settings)?;
-            state.end()
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    impl<'de> Deserialize<'de> for ClassificationSettings {
-        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: Deserializer<'de>,
-        {
-            enum Field {
-                Supervised,
-                KnnClassifierSettings,
-                DecisionTreeClassifierSettings,
-                RandomForestClassifierSettings,
-                LogisticRegressionSettings,
-                BernoulliNbSettings,
-                GaussianNbSettings,
-                CategoricalNbSettings,
-                MultinomialNbSettings,
-                SvcSettings,
-            }
-
-            impl<'de> Deserialize<'de> for Field {
-                fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-                where
-                    D: Deserializer<'de>,
-                {
-                    struct FieldVisitor;
-
-                    #[allow(clippy::elidable_lifetime_names)]
-                    impl<'de> Visitor<'de> for FieldVisitor {
-                        type Value = Field;
-
-                        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                            formatter.write_str("a valid field name for ClassificationSettings")
-                        }
-
-                        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-                        where
-                            E: de::Error,
-                        {
-                            match value {
-                                "supervised" => Ok(Field::Supervised),
-                                "knn_classifier_settings" => Ok(Field::KnnClassifierSettings),
-                                "decision_tree_classifier_settings" => {
-                                    Ok(Field::DecisionTreeClassifierSettings)
-                                }
-                                "random_forest_classifier_settings" => {
-                                    Ok(Field::RandomForestClassifierSettings)
-                                }
-                                "logistic_regression_settings" => {
-                                    Ok(Field::LogisticRegressionSettings)
-                                }
-                                "bernoulli_nb_settings" => Ok(Field::BernoulliNbSettings),
-                                "gaussian_nb_settings" => Ok(Field::GaussianNbSettings),
-                                "categorical_nb_settings" => Ok(Field::CategoricalNbSettings),
-                                "multinomial_nb_settings" => Ok(Field::MultinomialNbSettings),
-                                "svc_settings" => Ok(Field::SvcSettings),
-                                other => Err(de::Error::unknown_field(other, FIELDS)),
-                            }
-                        }
-                    }
-
-                    deserializer.deserialize_identifier(FieldVisitor)
-                }
-            }
-
-            struct ClassificationSettingsVisitor;
-
-            #[allow(clippy::elidable_lifetime_names)]
-            impl<'de> Visitor<'de> for ClassificationSettingsVisitor {
-                type Value = ClassificationSettings;
-
-                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    formatter.write_str("a map describing ClassificationSettings")
-                }
-
-                #[allow(clippy::too_many_lines)]
-                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-                where
-                    A: MapAccess<'de>,
-                {
-                    let mut supervised: Option<SupervisedSettings> = None;
-                    let mut knn_classifier_settings: Option<Option<KNNParameters>> = None;
-                    let mut decision_tree_classifier_settings: Option<
-                        Option<DecisionTreeClassifierParameters>,
-                    > = None;
-                    let mut random_forest_classifier_settings: Option<
-                        Option<RandomForestClassifierParameters>,
-                    > = None;
-                    let mut logistic_regression_settings: Option<
-                        Option<LogisticRegressionParameters<f64>>,
-                    > = None;
-                    let mut bernoulli_nb_settings: Option<Option<BernoulliNBParameters<f64>>> =
-                        None;
-                    let mut gaussian_nb_settings: Option<Option<GaussianNBParameters>> = None;
-                    let mut categorical_nb_settings: Option<Option<CategoricalNBParameters>> = None;
-                    let mut multinomial_nb_settings: Option<Option<MultinomialNBParameters>> = None;
-                    let mut svc_settings: Option<Option<SVCParameters>> = None;
-
-                    while let Some(key) = map.next_key()? {
-                        match key {
-                            Field::Supervised => {
-                                if supervised.is_some() {
-                                    return Err(de::Error::duplicate_field("supervised"));
-                                }
-                                supervised = Some(map.next_value()?);
-                            }
-                            Field::KnnClassifierSettings => {
-                                if knn_classifier_settings.is_some() {
-                                    return Err(de::Error::duplicate_field(
-                                        "knn_classifier_settings",
-                                    ));
-                                }
-                                knn_classifier_settings = Some(map.next_value()?);
-                            }
-                            Field::DecisionTreeClassifierSettings => {
-                                if decision_tree_classifier_settings.is_some() {
-                                    return Err(de::Error::duplicate_field(
-                                        "decision_tree_classifier_settings",
-                                    ));
-                                }
-                                decision_tree_classifier_settings = Some(map.next_value()?);
-                            }
-                            Field::RandomForestClassifierSettings => {
-                                if random_forest_classifier_settings.is_some() {
-                                    return Err(de::Error::duplicate_field(
-                                        "random_forest_classifier_settings",
-                                    ));
-                                }
-                                random_forest_classifier_settings = Some(map.next_value()?);
-                            }
-                            Field::LogisticRegressionSettings => {
-                                if logistic_regression_settings.is_some() {
-                                    return Err(de::Error::duplicate_field(
-                                        "logistic_regression_settings",
-                                    ));
-                                }
-                                logistic_regression_settings = Some(map.next_value()?);
-                            }
-                            Field::BernoulliNbSettings => {
-                                if bernoulli_nb_settings.is_some() {
-                                    return Err(de::Error::duplicate_field(
-                                        "bernoulli_nb_settings",
-                                    ));
-                                }
-                                bernoulli_nb_settings = Some(map.next_value()?);
-                            }
-                            Field::GaussianNbSettings => {
-                                if gaussian_nb_settings.is_some() {
-                                    return Err(de::Error::duplicate_field("gaussian_nb_settings"));
-                                }
-                                gaussian_nb_settings = Some(map.next_value()?);
-                            }
-                            Field::CategoricalNbSettings => {
-                                if categorical_nb_settings.is_some() {
-                                    return Err(de::Error::duplicate_field(
-                                        "categorical_nb_settings",
-                                    ));
-                                }
-                                categorical_nb_settings = Some(map.next_value()?);
-                            }
-                            Field::MultinomialNbSettings => {
-                                if multinomial_nb_settings.is_some() {
-                                    return Err(de::Error::duplicate_field(
-                                        "multinomial_nb_settings",
-                                    ));
-                                }
-                                multinomial_nb_settings = Some(map.next_value()?);
-                            }
-                            Field::SvcSettings => {
-                                if svc_settings.is_some() {
-                                    return Err(de::Error::duplicate_field("svc_settings"));
-                                }
-                                svc_settings = Some(map.next_value()?);
-                            }
-                        }
-                    }
-
-                    let mut settings = ClassificationSettings::default();
-                    if let Some(value) = supervised {
-                        settings.supervised = value;
-                    }
-                    if let Some(value) = knn_classifier_settings {
-                        settings.knn_classifier_settings = value;
-                    }
-                    if let Some(value) = decision_tree_classifier_settings {
-                        settings.decision_tree_classifier_settings = value;
-                    }
-                    if let Some(value) = random_forest_classifier_settings {
-                        settings.random_forest_classifier_settings = value;
-                    }
-                    if let Some(value) = logistic_regression_settings {
-                        settings.logistic_regression_settings = value;
-                    }
-                    if let Some(value) = bernoulli_nb_settings {
-                        settings.bernoulli_nb_settings = value;
-                    }
-                    if let Some(value) = gaussian_nb_settings {
-                        settings.gaussian_nb_settings = value;
-                    }
-                    if let Some(value) = categorical_nb_settings {
-                        settings.categorical_nb_settings = value;
-                    }
-                    if let Some(value) = multinomial_nb_settings {
-                        settings.multinomial_nb_settings = value;
-                    }
-                    if let Some(value) = svc_settings {
-                        settings.svc_settings = value;
-                    }
-                    Ok(settings)
-                }
-            }
-
-            const FIELDS: &[&str] = &[
-                "supervised",
-                "knn_classifier_settings",
-                "decision_tree_classifier_settings",
-                "random_forest_classifier_settings",
-                "logistic_regression_settings",
-                "bernoulli_nb_settings",
-                "gaussian_nb_settings",
-                "categorical_nb_settings",
-                "multinomial_nb_settings",
-                "svc_settings",
-            ];
-
-            deserializer.deserialize_struct(
-                "ClassificationSettings",
-                FIELDS,
-                ClassificationSettingsVisitor,
-            )
-        }
     }
 }

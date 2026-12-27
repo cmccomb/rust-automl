@@ -63,8 +63,9 @@ fn test_extra_trees_regression_trains_successfully() {
                 ExtraTreesRegressorParameters::default()
                     .with_n_trees(25)
                     .with_min_samples_leaf(2)
-                    .with_seed(42)
-                    .with_keep_samples(true),
+                    .with_bootstrap(true)
+                    .with_oob_score(true)
+                    .with_seed(42),
             )
             .only(&RegressionAlgorithm::default_extra_trees_regressor());
     let algo = RegressionAlgorithm::default_extra_trees_regressor();

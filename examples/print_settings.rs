@@ -76,7 +76,8 @@ fn build_regression_settings() -> RegressionConfig {
                 .with_min_samples_leaf(8)
                 .with_min_samples_split(12)
                 .with_n_trees(125)
-                .with_keep_samples(true)
+                .with_bootstrap(true)
+                .with_oob_score(true)
                 .with_seed(7),
         )
         .with_decision_tree_regressor_settings(
