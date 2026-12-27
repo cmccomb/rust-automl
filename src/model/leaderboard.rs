@@ -66,7 +66,10 @@ fn mean(scores: impl Iterator<Item = f64>) -> Option<f64> {
     let (count, total) = scores.fold((0_usize, 0.0), |(count, sum), score| {
         (count + 1, sum + score)
     });
-    (count != 0).then(|| total / count as f64)
+    if count == 0 {
+        return None;
+    }
+    Some(total / count as f64)
 }
 
 /// Scores for a fitted candidate on one validation split.
