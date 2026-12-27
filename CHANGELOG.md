@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Upgrade the SmartCore backend to 0.9.1.
+- Add reproducible supervised validation and a programmatic model leaderboard.
+- Add classification probabilities and additional selection metrics.
+
 ## 0.4.0
 
 - Save and reload all 22 built-in estimators, including XGBoost, every
