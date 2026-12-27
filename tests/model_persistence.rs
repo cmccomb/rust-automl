@@ -1,3 +1,5 @@
+#[path = "fixtures/clustering_data.rs"]
+mod clustering_data;
 #[path = "fixtures/regression_data.rs"]
 mod regression_data;
 
@@ -7,17 +9,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use automl::algorithms::RegressionAlgorithm;
 use automl::settings::{
-    ColumnSelector, ImputeParams, ImputeStrategy, KNNParameters, Kernel, PreprocessingPipeline,
-    PreprocessingStep, RegressionSettings, SVRParameters, ScaleParams, ScaleStrategy,
-    StandardizeParams, XGRegressorParameters,
+    BernoulliNBParameters, CategoricalNBParameters, ClusteringAlgorithmName, ClusteringSettings,
+    ColumnSelector, ImputeParams, ImputeStrategy, KNNParameters, Kernel, MultinomialNBParameters,
+    PreprocessingPipeline, PreprocessingStep, RandomForestClassifierParameters, RegressionSettings,
+    SVCParameters, SVRParameters, ScaleParams, ScaleStrategy, StandardizeParams,
 };
-use automl::{DenseMatrix, ModelError, PersistenceError, RegressionModel};
+use automl::{
+    ClassificationAlgorithm, ClassificationModel, ClassificationSettings, ClusteringModel,
+    DenseMatrix, ModelError, PersistenceError, RegressionModel,
+};
 use regression_data::regression_testing_data;
 
 type Algorithm = RegressionAlgorithm<f64, f64, DenseMatrix<f64>, Vec<f64>>;
 type Model = RegressionModel<f64, f64, DenseMatrix<f64>, Vec<f64>>;
 type Settings = RegressionSettings<f64, f64, DenseMatrix<f64>, Vec<f64>>;
+type Classifier = ClassificationModel<f64, u32, DenseMatrix<f64>, Vec<u32>>;
+type ClassifierAlgorithm = ClassificationAlgorithm<f64, u32, DenseMatrix<f64>, Vec<u32>>;
 
+const MODEL_SNAPSHOT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/model_snapshot.json"
+);
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
 
 struct TempModelFile(PathBuf);
@@ -33,6 +45,10 @@ impl Drop for TempModelFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+fn read_model_snapshot() -> serde_json::Value {
+    serde_json::from_slice(&fs::read(MODEL_SNAPSHOT).unwrap()).unwrap()
 }
 
 fn inference_rows() -> DenseMatrix<f64> {
@@ -141,11 +157,17 @@ fn trained_and_loaded_models_validate_raw_input_columns() {
 }
 
 #[test]
-fn loads_version_one_artifact_with_fitted_standardization() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/model_v1_linear.json");
-    let model = Model::load(fixture).unwrap();
+fn current_snapshot_preserves_predictions_and_wire_format() {
+    let model = Model::load(MODEL_SNAPSHOT).unwrap();
     let input = DenseMatrix::from_2d_array(&[&[4.0, 2.0], &[2.0, 1.0]]).unwrap();
     assert_predictions_match(&[3.0, 2.0], &model.predict(input).unwrap());
+
+    let artifact = TempModelFile::new("current-snapshot");
+    model.save(&artifact.0).unwrap();
+    let mut expected = read_model_snapshot();
+    expected["crate_version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&artifact.0).unwrap()).unwrap();
+    assert_eq!(saved, expected);
 }
 
 #[test]
@@ -325,6 +347,9 @@ fn assert_invalid_fitted_state_rejected(name: &str, artifact: &Path) {
         "support_vector_regressor" => {
             encoded["algorithm"]["model"] = serde_json::Value::Null;
         }
+        "x_g_boost_regressor" => {
+            encoded["algorithm"]["model"]["regressors"] = serde_json::Value::Null;
+        }
         other => panic!("unexpected persisted algorithm {other}"),
     }
     fs::write(artifact, serde_json::to_vec_pretty(&encoded).unwrap()).unwrap();
@@ -349,9 +374,25 @@ fn supported_regressors_round_trip_through_files() {
         ("extra-trees", Algorithm::default_extra_trees_regressor()),
         ("decision-tree", Algorithm::default_decision_tree()),
         ("knn", Algorithm::default_knn_regressor()),
+        ("svr", Algorithm::default_support_vector_regressor()),
+        ("xgboost", Algorithm::default_xgboost_regressor()),
     ] {
         assert_algorithm_round_trip(name, &algorithm);
     }
+}
+
+#[test]
+fn lasso_rejects_an_interceptless_fit_before_prediction() {
+    use automl::settings::LassoParameters;
+    let (features, targets) = regression_testing_data();
+    let settings = Settings::default()
+        .with_number_of_folds(4)
+        .with_lasso_settings(LassoParameters::default().with_fit_intercept(false));
+    let mut model = Model::new(features, targets, settings);
+    let error = model
+        .train_with_algorithm(Algorithm::default_lasso())
+        .unwrap_err();
+    assert!(error.to_string().contains("lasso requires an intercept"));
 }
 
 #[test]
@@ -494,9 +535,10 @@ fn svr_and_fitted_preprocessing_round_trip_together() {
 
     let mut encoded: serde_json::Value =
         serde_json::from_slice(&fs::read(&artifact.0).unwrap()).unwrap();
-    assert_eq!(encoded["format"], "automl-supervised-model");
-    assert_eq!(encoded["version"], 1);
-    assert_eq!(encoded["smartcore_version"], "0.4.2");
+    let snapshot = read_model_snapshot();
+    for field in ["format", "version", "smartcore_version"] {
+        assert_eq!(encoded[field], snapshot[field]);
+    }
     assert!(encoded.get("x_train_raw").is_none());
     assert!(encoded.get("comparison").is_none());
 
@@ -518,7 +560,7 @@ fn svr_and_fitted_preprocessing_round_trip_together() {
 }
 
 #[test]
-fn save_rejects_untrained_and_xgboost_models_explicitly() {
+fn untrained_save_preserves_an_existing_artifact() {
     let (features, targets) = regression_testing_data();
     let artifact = TempModelFile::new("untrained");
     let untrained = Model::new(features.clone(), targets.clone(), Settings::default());
@@ -535,19 +577,9 @@ fn save_rejects_untrained_and_xgboost_models_explicitly() {
     good_model.save(&artifact.0).unwrap();
     let good_artifact = fs::read(&artifact.0).unwrap();
 
-    let settings = Settings::default()
-        .with_number_of_folds(4)
-        .with_xgboost_settings(XGRegressorParameters::default().with_n_estimators(2))
-        .only(&Algorithm::default_xgboost_regressor());
-    let mut xgboost = Model::new(features, targets, settings);
-    xgboost.train().unwrap();
-    let error = xgboost.save(&artifact.0).unwrap_err();
-    assert!(matches!(error, PersistenceError::UnsupportedAlgorithm(_)));
-    assert!(error.to_string().contains("XGBoost"));
-    assert!(
-        error
-            .to_string()
-            .contains(".skip(RegressionAlgorithm::default_xgboost_regressor())")
+    assert_eq!(
+        untrained.save(&artifact.0),
+        Err(PersistenceError::NotTrained)
     );
     assert_eq!(fs::read(&artifact.0).unwrap(), good_artifact);
     Model::load(&artifact.0).unwrap();
@@ -555,42 +587,246 @@ fn save_rejects_untrained_and_xgboost_models_explicitly() {
 
 #[test]
 fn load_validates_artifact_kind_and_version_before_model_data() {
-    let wrong_kind = TempModelFile::new("wrong-kind");
-    fs::write(
-        &wrong_kind.0,
-        r#"{"format":"other","version":1,"smartcore_version":"0.4.2"}"#,
-    )
-    .unwrap();
+    let snapshot = read_model_snapshot();
+    let artifact = TempModelFile::new("invalid-header");
+    let mut header = serde_json::json!({
+        "format": snapshot["format"],
+        "version": snapshot["version"],
+        "smartcore_version": snapshot["smartcore_version"],
+    });
+    header["format"] = serde_json::json!("other");
+    fs::write(&artifact.0, serde_json::to_vec(&header).unwrap()).unwrap();
     assert!(matches!(
-        Model::load(&wrong_kind.0),
+        Model::load(&artifact.0),
         Err(PersistenceError::InvalidFormat(_))
     ));
 
-    let future_version = TempModelFile::new("future-version");
-    fs::write(
-        &future_version.0,
-        r#"{"format":"automl-supervised-model","version":999,"smartcore_version":"0.4.2"}"#,
-    )
-    .unwrap();
-    let error = Model::load(&future_version.0)
-        .err()
-        .expect("future model version should fail");
+    header["format"] = snapshot["format"].clone();
+    let supported = u32::try_from(snapshot["version"].as_u64().unwrap()).unwrap();
+    for found in [supported - 1, supported + 1] {
+        header["version"] = serde_json::json!(found);
+        fs::write(&artifact.0, serde_json::to_vec(&header).unwrap()).unwrap();
+        let error = Model::load(&artifact.0)
+            .err()
+            .expect("a foreign model version should fail");
+        assert_eq!(
+            error,
+            PersistenceError::UnsupportedVersion { supported, found }
+        );
+    }
+
+    header["version"] = snapshot["version"].clone();
+    header["smartcore_version"] = serde_json::json!("0.0.0");
+    fs::write(&artifact.0, serde_json::to_vec(&header).unwrap()).unwrap();
+    assert!(matches!(
+        Model::load(&artifact.0),
+        Err(PersistenceError::InvalidFormat(_))
+    ));
+}
+
+#[test]
+fn clustering_round_trips_the_full_comparison_and_fitted_assignments() {
+    type Clusters = ClusteringModel<f64, u8, DenseMatrix<f64>, Vec<u8>>;
+    let features = clustering_data::clustering_testing_data();
+    let settings = ClusteringSettings::default().with_k(2).with_min_samples(2);
+    let mut model = Clusters::new(features, settings);
+    let path = TempModelFile::new("clusters");
+    assert_eq!(model.save(&path.0), Err(PersistenceError::NotTrained));
+    model.try_train().unwrap();
+    let truth = vec![1, 1, 2, 2];
+    model.evaluate(&truth);
+    model.save(&path.0).unwrap();
+
+    let mut loaded = Clusters::load(&path.0).unwrap();
     assert_eq!(
-        error,
-        PersistenceError::UnsupportedVersion {
-            supported: 1,
-            found: 999,
-        }
+        loaded.trained_algorithm_names(),
+        model.trained_algorithm_names()
     );
-
-    let wrong_smartcore = TempModelFile::new("wrong-smartcore");
-    fs::write(
-        &wrong_smartcore.0,
-        r#"{"format":"automl-supervised-model","version":1,"smartcore_version":"0.4.3"}"#,
-    )
-    .unwrap();
+    assert_eq!(format!("{model}"), format!("{loaded}"));
+    let queries = DenseMatrix::from_2d_array(&[&[0.0, 0.1], &[8.9, 9.0], &[100.0, 100.0]]).unwrap();
+    for name in model.trained_algorithm_names() {
+        assert_eq!(
+            model.predict_with(name, &queries),
+            loaded.predict_with(name, &queries)
+        );
+        assert_eq!(
+            model.training_assignments(name),
+            loaded.training_assignments(name)
+        );
+    }
+    assert_eq!(model.predict(&queries), loaded.predict(&queries));
+    let wrong_width = DenseMatrix::from_2d_array(&[&[0.0]]).unwrap();
+    assert_eq!(model.predict(&wrong_width), loaded.predict(&wrong_width));
     assert!(matches!(
-        Model::load(&wrong_smartcore.0),
+        loaded.predict(&wrong_width),
+        Err(ModelError::Inference(_))
+    ));
+    assert!(loaded.try_train().is_err());
+    loaded.evaluate(&truth);
+    assert_eq!(format!("{model}"), format!("{loaded}"));
+    loaded.save(&path.0).unwrap();
+    let reloaded = Clusters::load(&path.0).unwrap();
+    assert_eq!(
+        reloaded.training_assignments(ClusteringAlgorithmName::Agglomerative),
+        model.training_assignments(ClusteringAlgorithmName::Agglomerative)
+    );
+    assert!(matches!(
+        Model::load(&path.0),
         Err(PersistenceError::InvalidFormat(_))
     ));
+
+    let mut encoded: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path.0).unwrap()).unwrap();
+    encoded["entries"][0]["assignments"] = serde_json::json!([0]);
+    fs::write(&path.0, serde_json::to_vec(&encoded).unwrap()).unwrap();
+    assert!(matches!(
+        Clusters::load(&path.0),
+        Err(PersistenceError::InvalidFormat(_))
+    ));
+}
+
+#[test]
+fn clustering_round_trips_undefined_scores() {
+    type Clusters = ClusteringModel<f64, u8, DenseMatrix<f64>, Vec<u8>>;
+    let features = clustering_data::clustering_testing_data();
+    let mut model = Clusters::new(features, ClusteringSettings::default());
+    model.try_train().unwrap();
+    model.evaluate(&vec![0, 0, 0, 0]);
+    let path = TempModelFile::new("undefined-cluster-scores");
+    model.save(&path.0).unwrap();
+    assert_eq!(
+        format!("{model}"),
+        format!("{}", Clusters::load(&path.0).unwrap())
+    );
+}
+
+#[test]
+fn f32_svc_round_trips_nonconsecutive_labels() {
+    type Model32 = ClassificationModel<f32, u32, DenseMatrix<f32>, Vec<u32>>;
+    let data =
+        DenseMatrix::from_2d_array(&[&[0.0_f32], &[2.0], &[0.1], &[2.1], &[0.2], &[2.2]]).unwrap();
+    let labels = vec![7, 40_000_001, 7, 40_000_001, 7, 40_000_001];
+    let mut model = Model32::new(data, labels, classifier_settings());
+    model
+        .train_with_algorithm(ClassificationAlgorithm::default_support_vector_classifier())
+        .unwrap();
+    let input = DenseMatrix::from_2d_array(&[&[0.1], &[2.1]]).unwrap();
+    let expected = model.predict(input.clone()).unwrap();
+    assert_eq!(expected, vec![7, 40_000_001]);
+    let path = TempModelFile::new("float32-svc");
+    model.save(&path.0).unwrap();
+    assert_eq!(
+        expected,
+        Model32::load(&path.0).unwrap().predict(input).unwrap()
+    );
+}
+
+fn classifier_data() -> (DenseMatrix<f64>, Vec<u32>) {
+    let labels = [11, 32, 77];
+    let mut samples = Vec::new();
+    let mut targets = Vec::new();
+    for index in 0_u32..36 {
+        let group = index % 3;
+        let repeat = index / 3;
+        samples.push(vec![
+            f64::from(4 * group + repeat % 2),
+            f64::from(1 + 4 * (2 - group) + (repeat / 2) % 2),
+        ]);
+        targets.push(labels[group as usize]);
+    }
+    (DenseMatrix::from_2d_vec(&samples).unwrap(), targets)
+}
+
+fn classifier_settings() -> ClassificationSettings {
+    ClassificationSettings::default()
+        .with_number_of_folds(3)
+        .with_random_forest_classifier_settings(
+            RandomForestClassifierParameters::default().with_n_trees(12),
+        )
+        .with_bernoulli_nb_settings(
+            BernoulliNBParameters::default()
+                .with_alpha(0.0)
+                .with_binarize(4.5),
+        )
+        .with_categorical_nb_settings(CategoricalNBParameters::default())
+        .with_multinomial_nb_settings(MultinomialNBParameters::default())
+        .with_svc_settings(SVCParameters::default())
+}
+
+fn assert_classifier_round_trip(
+    algorithm: ClassifierAlgorithm,
+    settings: ClassificationSettings,
+) -> TempModelFile {
+    let (features, labels) = classifier_data();
+    let mut model = Classifier::new(features, labels, settings);
+    let name = algorithm.to_string();
+    model
+        .train_with_algorithm(algorithm)
+        .unwrap_or_else(|error| panic!("training {name}: {error}"));
+    let queries = DenseMatrix::from_2d_array(&[&[0.0, 9.0], &[4.0, 5.0], &[8.0, 1.0]]).unwrap();
+    let predictions = model.predict(queries.clone()).unwrap();
+    let path = TempModelFile::new("classifier");
+    model
+        .save(&path.0)
+        .unwrap_or_else(|error| panic!("saving {name}: {error}"));
+    let mut loaded =
+        Classifier::load(&path.0).unwrap_or_else(|error| panic!("loading {name}: {error}"));
+    assert_eq!(
+        predictions,
+        loaded.predict(queries.clone()).unwrap(),
+        "{name}"
+    );
+    let wrong_width = DenseMatrix::from_2d_array(&[&[0.0]]).unwrap();
+    assert_eq!(
+        model.predict(wrong_width.clone()),
+        loaded.predict(wrong_width)
+    );
+    assert!(loaded.train().is_err());
+    loaded.save(&path.0).unwrap();
+    assert_eq!(
+        predictions,
+        Classifier::load(&path.0).unwrap().predict(queries).unwrap()
+    );
+    path
+}
+
+#[test]
+fn every_classifier_round_trips_including_unsmoothed_bernoulli() {
+    let algorithms = ClassifierAlgorithm::all_algorithms(&classifier_settings());
+    assert_eq!(algorithms.len(), 9);
+    for algorithm in algorithms {
+        assert_classifier_round_trip(algorithm, classifier_settings());
+    }
+}
+
+#[test]
+fn classifier_round_trips_with_fitted_preprocessing() {
+    let settings = classifier_settings()
+        .add_step(PreprocessingStep::Standardize(StandardizeParams::default()));
+    assert_classifier_round_trip(ClassifierAlgorithm::default_logistic_regression(), settings);
+}
+
+#[test]
+fn every_svc_kernel_round_trips_and_rejects_an_invalid_pair() {
+    for kernel in [
+        Kernel::Linear,
+        Kernel::Polynomial(2.0, 0.25, 1.0),
+        Kernel::RBF(0.25),
+        Kernel::Sigmoid(0.1, 0.0),
+    ] {
+        let settings =
+            classifier_settings().with_svc_settings(SVCParameters::default().with_kernel(kernel));
+        let path = assert_classifier_round_trip(
+            ClassifierAlgorithm::default_support_vector_classifier(),
+            settings,
+        );
+        let mut encoded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path.0).unwrap()).unwrap();
+        encoded["algorithm"]["model"]["pairs"] = serde_json::json!([]);
+        fs::write(&path.0, serde_json::to_vec(&encoded).unwrap()).unwrap();
+        assert!(matches!(
+            Classifier::load(&path.0),
+            Err(PersistenceError::Decode(_))
+        ));
+    }
 }

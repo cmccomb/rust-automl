@@ -120,3 +120,38 @@ fn validate_positive(value: f64, name: &str) -> Result<(), Failed> {
         ))
     }
 }
+
+pub(crate) fn validate_persisted_kernel(kernel: &SmartcoreKernels) -> Result<(), String> {
+    match kernel {
+        SmartcoreKernels::Linear => Ok(()),
+        SmartcoreKernels::RBF { gamma } => validate_kernel_parameter(*gamma, "RBF gamma", true),
+        SmartcoreKernels::Polynomial {
+            degree,
+            gamma,
+            coef0,
+        } => {
+            validate_kernel_parameter(*degree, "polynomial degree", true)?;
+            validate_kernel_parameter(*gamma, "polynomial gamma", true)?;
+            validate_kernel_parameter(*coef0, "polynomial coef0", false)
+        }
+        SmartcoreKernels::Sigmoid { gamma, coef0 } => {
+            validate_kernel_parameter(*gamma, "sigmoid gamma", false)?;
+            validate_kernel_parameter(*coef0, "sigmoid coef0", false)
+        }
+    }
+}
+
+fn validate_kernel_parameter(
+    value: Option<f64>,
+    name: &str,
+    must_be_positive: bool,
+) -> Result<(), String> {
+    let value = value.ok_or_else(|| format!("persisted SVM kernel is missing {name}"))?;
+    if !value.is_finite() {
+        return Err(format!("persisted SVM {name} is not finite"));
+    }
+    if must_be_positive && value <= 0.0 {
+        return Err(format!("persisted SVM {name} must be positive"));
+    }
+    Ok(())
+}

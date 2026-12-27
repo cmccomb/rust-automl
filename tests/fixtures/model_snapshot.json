@@ -1,8 +1,8 @@
 {
   "format": "automl-supervised-model",
-  "version": 1,
-  "crate_version": "0.3.2",
-  "smartcore_version": "0.4.2",
+  "version": 2,
+  "crate_version": "0.4.0",
+  "smartcore_version": "0.4.10",
   "input_columns": 2,
   "settings": {
     "supervised": {
@@ -40,7 +40,8 @@
       "alpha": 1.0,
       "normalize": true,
       "tol": 0.0001,
-      "max_iter": 1000
+      "max_iter": 1000,
+      "fit_intercept": true
     },
     "ridge_settings": {
       "solver": "Cholesky",

@@ -2,7 +2,8 @@
 
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
-use std::io;
+use std::fs::File;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 use atomic_write_file::AtomicWriteFile;
@@ -11,6 +12,28 @@ use serde_json::{Map, Value};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
+
+const MODEL_FORMAT_VERSION: u32 = 2;
+const SMARTCORE_MODEL_VERSION: &str = "0.4.10";
+
+#[derive(Serialize)]
+pub(crate) struct ArtifactHeader {
+    format: &'static str,
+    version: u32,
+    crate_version: &'static str,
+    smartcore_version: &'static str,
+}
+
+impl ArtifactHeader {
+    pub(crate) fn new(format: &'static str) -> Self {
+        Self {
+            format,
+            version: MODEL_FORMAT_VERSION,
+            crate_version: env!("CARGO_PKG_VERSION"),
+            smartcore_version: SMARTCORE_MODEL_VERSION,
+        }
+    }
+}
 
 /// Errors produced while saving or loading a model artifact.
 #[non_exhaustive]
@@ -35,7 +58,7 @@ pub enum PersistenceError {
     InvalidFormat(String),
     /// The artifact uses an unsupported format version.
     UnsupportedVersion {
-        /// Newest format version understood by this crate version.
+        /// Current artifact format version supported by this crate.
         supported: u32,
         /// Format version stored in the artifact.
         found: u32,
@@ -71,6 +94,47 @@ impl Error for PersistenceError {}
 
 /// Convenience result type for model persistence operations.
 pub type PersistenceResult<T> = Result<T, PersistenceError>;
+
+pub(crate) fn read_artifact(path: &Path, expected_format: &str) -> PersistenceResult<Value> {
+    let file = File::open(path).map_err(|error| io_error("open model artifact", path, &error))?;
+    let value: Value = serde_json::from_reader(BufReader::new(file)).map_err(|error| {
+        if error.is_io() {
+            PersistenceError::Io {
+                operation: "read model artifact",
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            }
+        } else {
+            PersistenceError::Decode(error.to_string())
+        }
+    })?;
+    let format = value.get("format").and_then(Value::as_str);
+    if format != Some(expected_format) {
+        return Err(PersistenceError::InvalidFormat(format!(
+            "expected format {expected_format:?}, found {format:?}"
+        )));
+    }
+    let version = value
+        .get("version")
+        .and_then(Value::as_u64)
+        .and_then(|version| u32::try_from(version).ok())
+        .ok_or_else(|| {
+            PersistenceError::InvalidFormat("artifact has no valid format version".to_string())
+        })?;
+    if version != MODEL_FORMAT_VERSION {
+        return Err(PersistenceError::UnsupportedVersion {
+            supported: MODEL_FORMAT_VERSION,
+            found: version,
+        });
+    }
+    let smartcore_version = value.get("smartcore_version").and_then(Value::as_str);
+    if smartcore_version != Some(SMARTCORE_MODEL_VERSION) {
+        return Err(PersistenceError::InvalidFormat(format!(
+            "expected SmartCore model version {SMARTCORE_MODEL_VERSION}, found {smartcore_version:?}"
+        )));
+    }
+    Ok(value)
+}
 
 pub(crate) fn write_atomic<T>(path: &Path, value: &T) -> PersistenceResult<()>
 where
@@ -152,4 +216,26 @@ pub(crate) fn numeric_array(value: &Value, context: &str) -> Result<usize, Strin
         finite_number(value, &format!("{context}[{index}]"))?;
     }
     Ok(values.len())
+}
+
+// CBOR preserves numerical values such as log(0) in fitted naive Bayes
+// models and undefined clustering metrics inside the JSON artifact.
+pub(crate) mod cbor_payload {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+
+    pub(crate) fn serialize<M: Serialize, S: Serializer>(
+        model: &M,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut encoded = Vec::new();
+        ciborium::into_writer(model, &mut encoded).map_err(ser::Error::custom)?;
+        serializer.serialize_bytes(&encoded)
+    }
+
+    pub(crate) fn deserialize<'de, M: de::DeserializeOwned, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<M, D::Error> {
+        let encoded = Vec::<u8>::deserialize(deserializer)?;
+        ciborium::from_reader(encoded.as_slice()).map_err(de::Error::custom)
+    }
 }
