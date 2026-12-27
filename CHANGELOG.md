@@ -2,9 +2,18 @@
 
 ## 0.5.0
 
-- Upgrade the SmartCore backend to 0.9.1.
-- Add reproducible supervised validation and a programmatic model leaderboard.
-- Add classification probabilities and additional selection metrics.
+- Upgrade to SmartCore 0.9.1, add the opt-in Extra Trees classifier, and
+  support Lasso without a fitted intercept.
+- Add reproducible shuffled validation, stratified classification folds, and
+  caller-supplied row splits for holdouts, groups, and time-ordered data.
+- Expose a typed leaderboard with split indices, candidate parameters,
+  fold scores, fit times, and candidate failures. Keep successful candidates
+  available when another candidate fails.
+- Add class probabilities with stable label order for decision trees, KNN,
+  random forests, and Extra Trees. Support balanced accuracy, log loss,
+  and binary ROC AUC for model selection.
+- Write format-3 model artifacts with SmartCore 0.9.1. A model saved with 0.4
+  needs to be retrained and saved with 0.5.
 
 ## 0.4.0
 
