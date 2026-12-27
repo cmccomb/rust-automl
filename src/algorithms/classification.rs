@@ -3,7 +3,7 @@
 use std::fmt::{Display, Formatter};
 use std::time::Instant;
 
-use super::supervised_train::SupervisedTrain;
+use super::supervised_train::{SupervisedTrain, require_empty_preprocessing};
 use crate::model::{
     ComparisonEntry, SupervisedModel, ValidationSplit,
     persistence::{cbor_payload, required_field},
@@ -438,6 +438,7 @@ where
         y: &OutputArray,
         settings: &ClassificationSettings,
     ) -> Result<(CrossValidationResult, Self), Failed> {
+        require_empty_preprocessing(&settings.supervised.preprocessing)?;
         let mut model = SupervisedModel::new(
             x.clone(),
             y.clone(),
@@ -717,12 +718,15 @@ where
         >>::fit(self, x, y, settings)
     }
 
-    /// Perform cross-validation for the algorithm.
+    /// Cross-validate the estimator and refit it on the supplied features.
+    ///
+    /// This method requires an empty preprocessing pipeline. For fold-local
+    /// preprocessing and predictions on raw features, use
+    /// [`crate::SupervisedModel::train_with_algorithm`].
     ///
     /// # Errors
     ///
-    /// Returns [`Failed`] if cross-validation fails.
-    #[allow(clippy::missing_errors_doc)]
+    /// Returns [`Failed`] if preprocessing is configured or cross-validation fails.
     pub fn cv(
         self,
         x: &InputArray,

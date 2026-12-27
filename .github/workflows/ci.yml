@@ -91,3 +91,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Persistence and retraining
         run: cargo test --test model_persistence --test supervised_retraining
+
+  package-msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Package on stable
+        run: cargo package
+      - name: Test the packaged crate on Rust 1.89
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 test --locked --manifest-path target/package/automl-*/Cargo.toml
