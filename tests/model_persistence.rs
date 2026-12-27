@@ -26,6 +26,10 @@ type Settings = RegressionSettings<f64, f64, DenseMatrix<f64>, Vec<f64>>;
 type Classifier = ClassificationModel<f64, u32, DenseMatrix<f64>, Vec<u32>>;
 type ClassifierAlgorithm = ClassificationAlgorithm<f64, u32, DenseMatrix<f64>, Vec<u32>>;
 
+const MODEL_SNAPSHOT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/model_snapshot.json"
+);
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
 
 struct TempModelFile(PathBuf);
@@ -41,6 +45,10 @@ impl Drop for TempModelFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+fn read_model_snapshot() -> serde_json::Value {
+    serde_json::from_slice(&fs::read(MODEL_SNAPSHOT).unwrap()).unwrap()
 }
 
 fn inference_rows() -> DenseMatrix<f64> {
@@ -149,23 +157,17 @@ fn trained_and_loaded_models_validate_raw_input_columns() {
 }
 
 #[test]
-fn legacy_artifact_reports_an_unsupported_version() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/model_v1_linear.json");
-    assert!(matches!(
-        Model::load(fixture),
-        Err(PersistenceError::UnsupportedVersion {
-            supported: 2,
-            found: 1
-        })
-    ));
-}
-
-#[test]
-fn loads_version_two_artifact_with_fitted_standardization() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/model_v2_linear.json");
-    let model = Model::load(fixture).unwrap();
+fn current_snapshot_preserves_predictions_and_wire_format() {
+    let model = Model::load(MODEL_SNAPSHOT).unwrap();
     let input = DenseMatrix::from_2d_array(&[&[4.0, 2.0], &[2.0, 1.0]]).unwrap();
     assert_predictions_match(&[3.0, 2.0], &model.predict(input).unwrap());
+
+    let artifact = TempModelFile::new("current-snapshot");
+    model.save(&artifact.0).unwrap();
+    let mut expected = read_model_snapshot();
+    expected["crate_version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&artifact.0).unwrap()).unwrap();
+    assert_eq!(saved, expected);
 }
 
 #[test]
@@ -533,9 +535,10 @@ fn svr_and_fitted_preprocessing_round_trip_together() {
 
     let mut encoded: serde_json::Value =
         serde_json::from_slice(&fs::read(&artifact.0).unwrap()).unwrap();
-    assert_eq!(encoded["format"], "automl-supervised-model");
-    assert_eq!(encoded["version"], 2);
-    assert_eq!(encoded["smartcore_version"], "0.4.10");
+    let snapshot = read_model_snapshot();
+    for field in ["format", "version", "smartcore_version"] {
+        assert_eq!(encoded[field], snapshot[field]);
+    }
     assert!(encoded.get("x_train_raw").is_none());
     assert!(encoded.get("comparison").is_none());
 
@@ -584,42 +587,39 @@ fn untrained_save_preserves_an_existing_artifact() {
 
 #[test]
 fn load_validates_artifact_kind_and_version_before_model_data() {
-    let wrong_kind = TempModelFile::new("wrong-kind");
-    fs::write(
-        &wrong_kind.0,
-        r#"{"format":"other","version":1,"smartcore_version":"0.4.2"}"#,
-    )
-    .unwrap();
+    let snapshot = read_model_snapshot();
+    let artifact = TempModelFile::new("invalid-header");
+    let mut header = serde_json::json!({
+        "format": snapshot["format"],
+        "version": snapshot["version"],
+        "smartcore_version": snapshot["smartcore_version"],
+    });
+    header["format"] = serde_json::json!("other");
+    fs::write(&artifact.0, serde_json::to_vec(&header).unwrap()).unwrap();
     assert!(matches!(
-        Model::load(&wrong_kind.0),
+        Model::load(&artifact.0),
         Err(PersistenceError::InvalidFormat(_))
     ));
 
-    let future_version = TempModelFile::new("future-version");
-    fs::write(
-        &future_version.0,
-        r#"{"format":"automl-supervised-model","version":999,"smartcore_version":"0.4.2"}"#,
-    )
-    .unwrap();
-    let error = Model::load(&future_version.0)
-        .err()
-        .expect("future model version should fail");
-    assert_eq!(
-        error,
-        PersistenceError::UnsupportedVersion {
-            supported: 2,
-            found: 999,
-        }
-    );
+    header["format"] = snapshot["format"].clone();
+    let supported = u32::try_from(snapshot["version"].as_u64().unwrap()).unwrap();
+    for found in [supported - 1, supported + 1] {
+        header["version"] = serde_json::json!(found);
+        fs::write(&artifact.0, serde_json::to_vec(&header).unwrap()).unwrap();
+        let error = Model::load(&artifact.0)
+            .err()
+            .expect("a foreign model version should fail");
+        assert_eq!(
+            error,
+            PersistenceError::UnsupportedVersion { supported, found }
+        );
+    }
 
-    let wrong_smartcore = TempModelFile::new("wrong-smartcore");
-    fs::write(
-        &wrong_smartcore.0,
-        r#"{"format":"automl-supervised-model","version":2,"smartcore_version":"0.4.3"}"#,
-    )
-    .unwrap();
+    header["version"] = snapshot["version"].clone();
+    header["smartcore_version"] = serde_json::json!("0.0.0");
+    fs::write(&artifact.0, serde_json::to_vec(&header).unwrap()).unwrap();
     assert!(matches!(
-        Model::load(&wrong_smartcore.0),
+        Model::load(&artifact.0),
         Err(PersistenceError::InvalidFormat(_))
     ));
 }

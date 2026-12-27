@@ -58,7 +58,7 @@ pub enum PersistenceError {
     InvalidFormat(String),
     /// The artifact uses an unsupported format version.
     UnsupportedVersion {
-        /// Newest format version understood by this crate version.
+        /// Current artifact format version supported by this crate.
         supported: u32,
         /// Format version stored in the artifact.
         found: u32,

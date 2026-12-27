@@ -39,11 +39,10 @@ A reloaded clustering model can predict, evaluate the saved assignments
 against reference labels, and save again. Call `ClusteringModel::new` with
 raw data before fitting again.
 
-## File format and compatibility
+## Artifact format
 
-AutoML 0.4 uses format version 2 and SmartCore 0.4.10. The loader checks the
-artifact format and version before decoding fitted state. Keep AutoML 0.3.2
-to run version-1 artifacts, or retrain and export with 0.4.0.
+AutoML 0.4 uses format version 2 and SmartCore 0.4.10. The loader requires
+the current artifact format and backend version before decoding fitted state.
 Lasso requires a fitted intercept because SmartCore 0.4.10's prediction path
 expects one.
 
@@ -57,6 +56,9 @@ support vectors, and cluster assignments.
 
 `cargo test --test model_persistence` covers all 22 built-in algorithm families,
 atomic save behavior, prediction and assignment parity, and malformed artifacts.
-It includes a checked-in format-2 fixture with known predictions and verifies
-that the format-1 fixture reports a version error. The public examples run with
-`cargo test --doc`.
+The suite loads the [current model snapshot](../tests/fixtures/model_snapshot.json),
+checks its predictions, and verifies that saving it reproduces the current
+format. For an incompatible format change, increment the format version and
+replace this snapshot with one written by the current `save` implementation.
+Tests generate invalid headers from the current snapshot. The public examples
+run with `cargo test --doc`.
