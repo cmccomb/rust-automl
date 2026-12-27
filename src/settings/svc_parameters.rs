@@ -3,7 +3,7 @@
 pub use crate::utils::kernels::Kernel;
 
 /// Parameters for support vector classification
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SVCParameters {
     /// Number of epochs to use in the epsilon-SVC model
     pub(crate) epoch: usize,

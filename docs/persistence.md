@@ -8,8 +8,9 @@ when loading. Send raw features in the same column order used for training.
 
 A regression or classification artifact stores the selected estimator,
 the fitted preprocessing pipeline, and the expected input column count.
-It also records the current settings, which can differ from the settings
-at the last successful training run. Reloaded models can predict and save
+It records the shared configuration, the selected estimator's parameters,
+and the probability-column label order when the estimator supports
+probabilities. The training leaderboard retains the full candidate configuration. Reloaded models can predict and save
 again. To train again, construct a model with raw features and targets.
 
 Use `train_with_algorithm` to evaluate and fit a specific configured estimator
@@ -18,7 +19,7 @@ demonstrates regression save and load.
 
 - **Regression** covers linear, ridge, lasso, elastic net, decision trees,
   random forests, extra trees, KNN, support vector regression, and XGBoost.
-- **Classification** covers decision trees, random forests, KNN, logistic
+- **Classification** covers decision trees, random forests, Extra Trees, KNN, logistic
   regression, support vector classification, and Gaussian, Bernoulli,
   multinomial, and categorical naive Bayes.
 
@@ -41,10 +42,9 @@ raw data before fitting again.
 
 ## Artifact format
 
-AutoML 0.4 uses format version 2 and SmartCore 0.4.10. The loader requires
+AutoML 0.5 uses format version 3 and SmartCore 0.9.1. The loader requires
 the current artifact format and backend version before decoding fitted state.
-Lasso requires a fitted intercept because SmartCore 0.4.10's prediction path
-expects one.
+Train and save new artifacts with 0.5 to use this format.
 
 Saves replace the destination atomically. The parent directory must exist.
 On Unix, new files use mode 0600, and overwrites retain the destination's
@@ -54,7 +54,7 @@ support vectors, and cluster assignments.
 
 ## Verification
 
-`cargo test --test model_persistence` covers all 22 built-in algorithm families,
+`cargo test --test model_persistence` covers all 23 built-in algorithm families,
 atomic save behavior, prediction and assignment parity, and malformed artifacts.
 The suite loads the [current model snapshot](../tests/fixtures/model_snapshot.json),
 checks its predictions, and verifies that saving it reproduces the current

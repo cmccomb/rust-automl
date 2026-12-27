@@ -116,8 +116,8 @@ where
             Metric::RSquared => Ok(r2),
             Metric::MeanAbsoluteError => Ok(mean_absolute_error),
             Metric::MeanSquaredError => Ok(mean_squared_error),
-            Metric::Accuracy => Err(SettingsError::UnsupportedMetric(Metric::Accuracy)),
             Metric::None => Err(SettingsError::MetricNotSet),
+            metric => Err(SettingsError::UnsupportedMetric(metric)),
         }
     }
 
@@ -229,6 +229,14 @@ where
     #[must_use]
     pub fn shuffle_data(self, shuffle: bool) -> Self {
         <Self as WithSupervisedSettings>::shuffle_data(self, shuffle)
+    }
+
+    /// Enable shuffling and use the supplied seed when building validation splits.
+    ///
+    /// The seed controls row assignment. Configure random estimators separately.
+    #[must_use]
+    pub fn with_validation_seed(self, seed: u64) -> Self {
+        <Self as WithSupervisedSettings>::with_validation_seed(self, seed)
     }
 
     /// Enable or disable verbose logging.
@@ -665,7 +673,7 @@ mod serde_impls {
     impl<INPUT, OUTPUT, InputArray, OutputArray> Serialize
         for RegressionSettings<INPUT, OUTPUT, InputArray, OutputArray>
     where
-        INPUT: FloatNumber + RealNumber + Serialize + 'static,
+        INPUT: FloatNumber + RealNumber + 'static,
         OUTPUT: FloatNumber + 'static,
         InputArray: smartcore::linalg::basic::arrays::Array2<INPUT>
             + QRDecomposable<INPUT>
@@ -691,7 +699,23 @@ mod serde_impls {
             state.serialize_field("skiplist", &skiplist)?;
             state.serialize_field("linear_settings", &self.linear_settings)?;
             state.serialize_field("lasso_settings", &self.lasso_settings)?;
-            state.serialize_field("ridge_settings", &self.ridge_settings)?;
+            // Represent the numeric parameter without imposing a Serde bound
+            // on the feature scalar used by the training API.
+            let ridge = self
+                .ridge_settings
+                .as_ref()
+                .map(|params| {
+                    Ok::<_, S::Error>(RidgeRegressionParameters {
+                        solver: params.solver.clone(),
+                        alpha: params.alpha.to_f64().ok_or_else(|| {
+                            serde::ser::Error::custom("ridge alpha cannot be represented as f64")
+                        })?,
+                        normalize: params.normalize,
+                        fit_intercept: params.fit_intercept,
+                    })
+                })
+                .transpose()?;
+            state.serialize_field("ridge_settings", &ridge)?;
             state.serialize_field("elastic_net_settings", &self.elastic_net_settings)?;
             state.serialize_field(
                 "decision_tree_regressor_settings",
