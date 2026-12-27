@@ -11,8 +11,8 @@
   estimator with the configured preprocessing and training options.
 - Store fitted pairwise support vector classifiers with a deterministic
   voting tie break. Preserve non-finite naive Bayes log probabilities.
-- Write artifact format 2 with SmartCore 0.4.10. Use AutoML 0.3.2 to read
-  existing format-1 artifacts.
+- Write artifact format 2 with SmartCore 0.4.10. The loader requires the
+  current artifact format and backend version.
 
 ## 0.3.2
 
