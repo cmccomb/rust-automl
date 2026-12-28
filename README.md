@@ -9,8 +9,10 @@ Train, compare, and predict with machine-learning models in Rust, using
 
 ## Install
 
+Requires Rust 1.89 or later.
+
 ```toml
-automl = "0.4.0"
+automl = "0.5.0"
 ```
 
 ## Quickstart
@@ -20,32 +22,45 @@ the best model:
 
 ```rust
 use automl::{ClassificationModel, ClassificationSettings, DenseMatrix};
+use automl::settings::Metric;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rows: Vec<Vec<f64>> = (0..24).map(|i| vec![f64::from(i)]).collect();
     let features = DenseMatrix::from_2d_vec(&rows)?;
     let labels: Vec<u32> = (0..24).map(|i| u32::from(i >= 12)).collect();
-    let settings = ClassificationSettings::default().with_number_of_folds(3);
+    let settings = ClassificationSettings::default()
+        .with_number_of_folds(3)
+        .with_validation_seed(42)
+        .sorted_by(Metric::LogLoss);
     let mut classifier = ClassificationModel::new(features, labels, settings);
     classifier.train()?;
 
-    println!("{classifier}");
-    let predictions = classifier.predict(DenseMatrix::from_2d_array(&[&[2.0], &[20.0]])?)?;
-    println!("Predictions: {predictions:?}");
+    if let Some(report) = classifier.leaderboard() {
+        for entry in &report.entries {
+            println!("{} {:?} {:?}", entry.algorithm, entry.mean_validation_score(), entry.status);
+        }
+    }
+    let predictions = classifier.predict_proba(DenseMatrix::from_2d_array(&[&[2.0], &[20.0]])?)?;
+    println!("Probability columns for classes {:?}", predictions.classes);
     Ok(())
 }
 ```
 
-A successful `train()` replaces the previous results. A failed retraining attempt
-preserves the last successful model and fitted preprocessing; settings edits are
-retained so you can correct them and retry.
+An individual candidate failure appears in the leaderboard. If the whole run
+fails, the last successful model and its report remain available. Classification
+stratifies folds by default. Use `train_with_splits` to supply row indices for
+grouped, time-ordered, or holdout validation. See
+[supervised validation](docs/preprocessing.md#cross-validation-and-model-selection)
+for the scoring and refit rules.
 
 ## Models and preprocessing
 
 - **Regression:** linear, ridge, lasso, elastic net, decision trees, random forests,
   extra trees, KNN, support vector regression, and `XGBoost`.
-- **Classification:** decision trees, random forests, logistic regression, KNN,
-  support vector classifiers, and naive Bayes variants.
+- **Classification:** decision trees, random forests, Extra Trees, logistic
+  regression, KNN, support vector classifiers, and naive Bayes variants.
+  Decision trees, KNN, and both forest classifiers provide class probabilities.
+  Enable the Extra Trees classifier with `with_extra_trees_classifier_settings`.
 - **Clustering:** K-means, DBSCAN, and agglomerative clustering.
 - **Preprocessing:** scaling, imputation, categorical encoding, power transforms,
   column selection, PCA/SVD, interactions, and polynomial features.

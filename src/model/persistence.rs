@@ -13,8 +13,8 @@ use serde_json::{Map, Value};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 
-const MODEL_FORMAT_VERSION: u32 = 2;
-const SMARTCORE_MODEL_VERSION: &str = "0.4.10";
+const MODEL_FORMAT_VERSION: u32 = 3;
+const SMARTCORE_MODEL_VERSION: &str = "0.9.1";
 
 #[derive(Serialize)]
 pub(crate) struct ArtifactHeader {

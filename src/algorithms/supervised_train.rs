@@ -1,9 +1,19 @@
 use smartcore::api::SupervisedEstimator;
-use smartcore::error::Failed;
+use smartcore::error::{Failed, FailedError};
 use smartcore::linalg::basic::arrays::{Array1, Array2};
 use smartcore::model_selection::{CrossValidationResult, KFold};
 
-use crate::settings::SettingsError;
+use crate::settings::{PreprocessingPipeline, SettingsError};
+
+pub(super) fn require_empty_preprocessing(pipeline: &PreprocessingPipeline) -> Result<(), Failed> {
+    if pipeline.is_empty() {
+        return Ok(());
+    }
+    Err(Failed::because(
+        FailedError::ParametersError,
+        "algorithm-level cv requires an empty preprocessing pipeline; use SupervisedModel::train_with_algorithm",
+    ))
+}
 
 /// Trait encapsulating shared training logic for supervised algorithms.
 pub trait SupervisedTrain<INPUT, OUTPUT, InputArray, OutputArray, Settings>

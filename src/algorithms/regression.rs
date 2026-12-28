@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::mem;
 use std::time::Instant;
 
-use super::supervised_train::SupervisedTrain;
+use super::supervised_train::{SupervisedTrain, require_empty_preprocessing};
 use crate::model::{
     ComparisonEntry,
     persistence::{
@@ -78,7 +78,7 @@ where
     }
 }
 
-// Projection of SmartCore 0.4.10's private SVR Serde representation. Any
+// Projection of SmartCore 0.9.1's private SVR Serde representation. Any
 // SmartCore upgrade must revalidate these field names and bump the artifact
 // format if the persisted inference state changes.
 #[derive(Deserialize)]
@@ -494,14 +494,6 @@ fn checked_lasso_parameters(params: Option<&LassoParameters>) -> Result<LassoPar
             "lasso regression settings not provided",
         )
     })?;
-    // SmartCore 0.4.10 leaves the intercept unset when disabled, but its
-    // prediction path always unwraps the fitted intercept.
-    if !params.fit_intercept {
-        return Err(Failed::because(
-            FailedError::ParametersError,
-            "lasso requires an intercept with SmartCore 0.4.10",
-        ));
-    }
     Ok(params.clone())
 }
 
@@ -597,10 +589,19 @@ fn validate_linear_model(value: &serde_json::Value, name: &str) -> Result<(), St
     if required_field(value, "coefficients", name)?.is_null() {
         return Err(format!("{name}.coefficients is missing"));
     }
-    finite_number(
-        required_field(value, "intercept", name)?,
-        &format!("{name}.intercept"),
-    )?;
+    let intercept = required_field(value, "intercept", name)?;
+    let context = format!("{name}.intercept");
+    if name == "linear" {
+        let values = required_field(intercept, "values", &context)?;
+        if numeric_array(values, &context)? != 1
+            || usize_number(required_field(intercept, "nrows", &context)?, &context)? != 1
+            || usize_number(required_field(intercept, "ncols", &context)?, &context)? != 1
+        {
+            return Err(format!("{context} must be a 1 by 1 matrix"));
+        }
+    } else {
+        finite_number(intercept, &context)?;
+    }
     Ok(())
 }
 
@@ -872,6 +873,7 @@ where
         y: &OutputArray,
         settings: &RegressionSettings<INPUT, OUTPUT, InputArray, OutputArray>,
     ) -> Result<(CrossValidationResult, Self), Failed> {
+        require_empty_preprocessing(&settings.supervised.preprocessing)?;
         let metric = Self::metric(settings)
             .map_err(|e| Failed::because(FailedError::ParametersError, &e.to_string()))?;
         match self {
@@ -1334,12 +1336,15 @@ where
         >>::fit(self, x, y, settings)
     }
 
-    /// Perform cross-validation for the algorithm.
+    /// Cross-validate the estimator and refit it on the supplied features.
+    ///
+    /// This method requires an empty preprocessing pipeline. For fold-local
+    /// preprocessing and predictions on raw features, use
+    /// [`crate::SupervisedModel::train_with_algorithm`].
     ///
     /// # Errors
     ///
-    /// Returns [`Failed`] if cross-validation fails.
-    #[allow(clippy::missing_errors_doc)]
+    /// Returns [`Failed`] if preprocessing is configured or cross-validation fails.
     pub fn cv(
         self,
         x: &InputArray,
@@ -1403,6 +1408,25 @@ where
                 )
             }
         }
+    }
+
+    fn candidate_name(&self) -> String {
+        self.to_string()
+    }
+
+    fn parameter_key(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::DecisionTreeRegressor(_) => "decision_tree_regressor_settings",
+            Self::RandomForestRegressor(_) => "random_forest_regressor_settings",
+            Self::ExtraTreesRegressor(_) => "extra_trees_settings",
+            Self::Linear(_) => "linear_settings",
+            Self::Ridge(_) => "ridge_settings",
+            Self::Lasso(_) => "lasso_settings",
+            Self::ElasticNet(_) => "elastic_net_settings",
+            Self::KNNRegressor(_) => "knn_regressor_settings",
+            Self::SupportVectorRegressor(_) => "svr_settings",
+            Self::XGBoostRegressor(_) => "xgboost_settings",
+        })
     }
 
     fn cross_validation_metric(

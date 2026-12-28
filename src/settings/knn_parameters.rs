@@ -5,7 +5,7 @@ use smartcore::numbers::{floatnum::FloatNumber, realnum::RealNumber};
 pub use smartcore::{algorithm::neighbour::KNNAlgorithmName, neighbors::KNNWeightFunction};
 
 /// Parameters for k-nearest neighbor (KNN) algorithms
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct KNNParameters {
     /// Number of nearest neighbors to use
     pub(crate) k: usize,

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0
+
+- Upgrade to SmartCore 0.9.1, add the opt-in Extra Trees classifier, and
+  support Lasso without a fitted intercept.
+- Declare Rust 1.89 as the minimum and test the published package layout on it.
+- Reject configured preprocessing in algorithm-level classification and regression
+  `cv`. Use `train_with_algorithm` to keep the fitted preprocessing for inference.
+- Add reproducible shuffled validation, stratified classification folds, and
+  caller-supplied row splits for holdouts, groups, and time-ordered data.
+- Expose a typed leaderboard with split indices, candidate parameters,
+  fold scores, fit times, and candidate failures. Keep successful candidates
+  available when another candidate fails.
+- Add class probabilities with stable label order for decision trees, KNN,
+  random forests, and Extra Trees. Support balanced accuracy, log loss,
+  and binary ROC AUC for model selection.
+- Write format-3 model artifacts with SmartCore 0.9.1. A model saved with 0.4
+  needs to be retrained and saved with 0.5.
+
 ## 0.4.0
 
 - Save and reload all 22 built-in estimators, including XGBoost, every

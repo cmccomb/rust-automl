@@ -3,17 +3,22 @@
 use std::fmt::{Display, Formatter};
 use std::time::Instant;
 
-use super::supervised_train::SupervisedTrain;
+use super::supervised_train::{SupervisedTrain, require_empty_preprocessing};
 use crate::model::{
-    ComparisonEntry,
+    ComparisonEntry, SupervisedModel, ValidationSplit,
     persistence::{cbor_payload, required_field},
     supervised::Algorithm,
+    validation::stratified_splits,
 };
-use crate::settings::{BernoulliNBParameters, ClassificationSettings, SettingsError};
+use crate::settings::{
+    BernoulliNBParameters, ClassificationSettings, FinalAlgorithm, Metric, SettingsError,
+    SupervisedSettings,
+};
 use crate::utils::distance::KNNRegressorDistance;
 use num_traits::Unsigned;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use smartcore::api::SupervisedEstimator;
+use smartcore::ensemble::extra_trees_classifier::ExtraTreesClassifier;
 use smartcore::error::{Failed, FailedError};
 use smartcore::linalg::basic::arrays::{Array1, Array2, MutArrayView1, MutArrayView2};
 use smartcore::linalg::basic::matrix::DenseMatrix;
@@ -22,7 +27,7 @@ use smartcore::linalg::traits::evd::EVDDecomposable;
 use smartcore::linalg::traits::qr::QRDecomposable;
 use smartcore::linalg::traits::svd::SVDDecomposable;
 use smartcore::linear::logistic_regression::LogisticRegressionParameters;
-use smartcore::model_selection::{BaseKFold, CrossValidationResult};
+use smartcore::model_selection::CrossValidationResult;
 use smartcore::naive_bayes::{
     bernoulli::{
         BernoulliNB as SmartcoreBernoulliNB,
@@ -373,6 +378,8 @@ where
             OutputArray,
         >,
     ),
+    /// Extremely randomized trees classifier.
+    ExtraTreesClassifier(ExtraTreesClassifier<INPUT, OUTPUT, InputArray, OutputArray>),
     /// Logistic regression classifier
     LogisticRegression(
         smartcore::linear::logistic_regression::LogisticRegression<
@@ -425,250 +432,20 @@ where
         self.fit_estimator(x, y, settings)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn cv(
         self,
         x: &InputArray,
         y: &OutputArray,
         settings: &ClassificationSettings,
     ) -> Result<(CrossValidationResult, Self), Failed> {
-        let metric = Self::metric(settings)
-            .map_err(|e| Failed::because(FailedError::ParametersError, &e.to_string()))?;
-        match self {
-            Self::DecisionTreeClassifier(_) => Self::cross_validate_with(
-                self,
-                smartcore::tree::decision_tree_classifier::DecisionTreeClassifier::new(),
-                settings
-                    .decision_tree_classifier_settings
-                    .clone()
-                    .ok_or_else(|| {
-                        Failed::because(
-                            FailedError::ParametersError,
-                            "decision tree classifier settings not provided",
-                        )
-                    })?,
-                x,
-                y,
-                settings,
-                &settings.get_kfolds(),
-                metric,
-            ),
-            Self::KNNClassifier(_) => {
-                let params = settings
-                    .knn_classifier_settings
-                    .as_ref()
-                    .ok_or_else(|| {
-                        Failed::because(
-                            FailedError::ParametersError,
-                            "KNN classifier settings not provided",
-                        )
-                    })?
-                    .to_classifier_params::<INPUT>()
-                    .map_err(|e| Failed::because(FailedError::ParametersError, &e.to_string()))?;
-                Self::cross_validate_with(
-                    self,
-                    smartcore::neighbors::knn_classifier::KNNClassifier::new(),
-                    params,
-                    x,
-                    y,
-                    settings,
-                    &settings.get_kfolds(),
-                    metric,
-                )
-            }
-            Self::RandomForestClassifier(_) => Self::cross_validate_with(
-                self,
-                smartcore::ensemble::random_forest_classifier::RandomForestClassifier::new(),
-                settings
-                    .random_forest_classifier_settings
-                    .clone()
-                    .ok_or_else(|| {
-                        Failed::because(
-                            FailedError::ParametersError,
-                            "random forest classifier settings not provided",
-                        )
-                    })?,
-                x,
-                y,
-                settings,
-                &settings.get_kfolds(),
-                metric,
-            ),
-            Self::LogisticRegression(_) => {
-                let lr_settings =
-                    settings
-                        .logistic_regression_settings
-                        .as_ref()
-                        .ok_or_else(|| {
-                            Failed::because(
-                                FailedError::ParametersError,
-                                "logistic regression settings not provided",
-                            )
-                        })?;
-
-                let params = LogisticRegressionParameters {
-                    solver: lr_settings.solver.clone(),
-                    alpha: {
-                        let alpha = INPUT::from(lr_settings.alpha).ok_or_else(|| {
-                            Failed::input("alpha value cannot be represented as input type")
-                        })?;
-                        if !alpha.is_finite() {
-                            return Err(Failed::input("alpha value must be finite"));
-                        }
-                        alpha
-                    },
-                };
-
-                Self::cross_validate_with(
-                    self,
-                    smartcore::linear::logistic_regression::LogisticRegression::new(),
-                    params,
-                    x,
-                    y,
-                    settings,
-                    &settings.get_kfolds(),
-                    metric,
-                )
-            }
-            Self::SupportVectorClassifier(_) => {
-                let svc_settings = settings.svc_settings.as_ref().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "support vector classifier settings not provided",
-                    )
-                })?;
-                let kfold = settings.get_kfolds();
-                let mut test_score = Vec::with_capacity(kfold.n_splits);
-                let mut train_score = Vec::with_capacity(kfold.n_splits);
-                for (train_idx, test_idx) in kfold.split(x) {
-                    let train_x = x.take(&train_idx, 0);
-                    let train_y = y.take(&train_idx);
-                    let test_x = x.take(&test_idx, 0);
-                    let test_y = y.take(&test_idx);
-                    let fold_model =
-                        OwnedSupportVectorClassifier::fit(&train_x, &train_y, svc_settings)?;
-                    train_score.push(metric(&train_y, &fold_model.predict_array(&train_x)?));
-                    test_score.push(metric(&test_y, &fold_model.predict_array(&test_x)?));
-                }
-                let result = CrossValidationResult {
-                    test_score,
-                    train_score,
-                };
-                let final_model = OwnedSupportVectorClassifier::fit(x, y, svc_settings)?;
-                Ok((result, Self::SupportVectorClassifier(Some(final_model))))
-            }
-            Self::BernoulliNB(_) => {
-                let params = settings.bernoulli_nb_settings.clone().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "Bernoulli NB settings not provided",
-                    )
-                })?;
-                let typed_params = convert_bernoulli_parameters::<INPUT>(&params)?;
-                let threshold = typed_params.binarize;
-                let converted = prepare_bernoulli_dense_matrix::<INPUT, _>(x, threshold)?;
-                let mut params_for_fit = typed_params.clone();
-                params_for_fit.binarize = None;
-                let kfold = settings.get_kfolds();
-                let mut test_scores: Vec<f64> = Vec::with_capacity(kfold.n_splits);
-                let mut train_scores: Vec<f64> = Vec::with_capacity(kfold.n_splits);
-                for (train_idx, test_idx) in kfold.split(&converted) {
-                    let train_x = converted.take(&train_idx, 0);
-                    let train_y = y.take(&train_idx);
-                    let test_x = converted.take(&test_idx, 0);
-                    let test_y = y.take(&test_idx);
-                    let fold_model =
-                        SmartcoreBernoulliNB::fit(&train_x, &train_y, params_for_fit.clone())?;
-                    let train_pred = fold_model.predict(&train_x)?;
-                    let test_pred = fold_model.predict(&test_x)?;
-                    train_scores.push(metric(&train_y, &train_pred));
-                    test_scores.push(metric(&test_y, &test_pred));
-                }
-                let result = CrossValidationResult {
-                    test_score: test_scores,
-                    train_score: train_scores,
-                };
-                let model = SmartcoreBernoulliNB::fit(&converted, y, params_for_fit)?;
-                Ok((
-                    result,
-                    Self::BernoulliNB(BernoulliNBModel::trained(model, threshold)),
-                ))
-            }
-            Self::GaussianNB(_) => Self::cross_validate_with(
-                self,
-                smartcore::naive_bayes::gaussian::GaussianNB::new(),
-                settings.gaussian_nb_settings.clone().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "Gaussian NB settings not provided",
-                    )
-                })?,
-                x,
-                y,
-                settings,
-                &settings.get_kfolds(),
-                metric,
-            ),
-            Self::CategoricalNB(_) => {
-                let params = settings.categorical_nb_settings.clone().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "Categorical NB settings not provided",
-                    )
-                })?;
-                let converted = convert_to_categorical_dense_matrix::<INPUT, OUTPUT, _>(x)?;
-                let kfold = settings.get_kfolds();
-                let mut test_scores: Vec<f64> = Vec::with_capacity(kfold.n_splits);
-                let mut train_scores: Vec<f64> = Vec::with_capacity(kfold.n_splits);
-                for (train_idx, test_idx) in kfold.split(&converted) {
-                    let train_x = converted.take(&train_idx, 0);
-                    let train_y = y.take(&train_idx);
-                    let test_x = converted.take(&test_idx, 0);
-                    let test_y = y.take(&test_idx);
-                    let fold_model = CategoricalNB::fit(&train_x, &train_y, params.clone())?;
-                    let train_pred = fold_model.predict(&train_x)?;
-                    let test_pred = fold_model.predict(&test_x)?;
-                    train_scores.push(metric(&train_y, &train_pred));
-                    test_scores.push(metric(&test_y, &test_pred));
-                }
-                let result = CrossValidationResult {
-                    test_score: test_scores,
-                    train_score: train_scores,
-                };
-                let model = CategoricalNB::fit(&converted, y, params)?;
-                Ok((result, Self::CategoricalNB(model)))
-            }
-            Self::MultinomialNB(_) => {
-                let params = settings.multinomial_nb_settings.clone().ok_or_else(|| {
-                    Failed::because(
-                        FailedError::ParametersError,
-                        "Multinomial NB settings not provided",
-                    )
-                })?;
-                let converted = convert_to_multinomial_dense_matrix::<INPUT, OUTPUT, _>(x)?;
-                let kfold = settings.get_kfolds();
-                let mut test_scores: Vec<f64> = Vec::with_capacity(kfold.n_splits);
-                let mut train_scores: Vec<f64> = Vec::with_capacity(kfold.n_splits);
-                for (train_idx, test_idx) in kfold.split(&converted) {
-                    let train_x = converted.take(&train_idx, 0);
-                    let train_y = y.take(&train_idx);
-                    let test_x = converted.take(&test_idx, 0);
-                    let test_y = y.take(&test_idx);
-                    let fold_model =
-                        SmartcoreMultinomialNB::fit(&train_x, &train_y, params.clone())?;
-                    let train_pred = fold_model.predict(&train_x)?;
-                    let test_pred = fold_model.predict(&test_x)?;
-                    train_scores.push(metric(&train_y, &train_pred));
-                    test_scores.push(metric(&test_y, &test_pred));
-                }
-                let result = CrossValidationResult {
-                    test_score: test_scores,
-                    train_score: train_scores,
-                };
-                let model = SmartcoreMultinomialNB::fit(&converted, y, params)?;
-                Ok((result, Self::MultinomialNB(model)))
-            }
-        }
+        require_empty_preprocessing(&settings.supervised.preprocessing)?;
+        let mut model = SupervisedModel::new(
+            x.clone(),
+            y.clone(),
+            settings.clone().with_final_model(FinalAlgorithm::Best),
+        );
+        model.train_with_algorithm(self)?;
+        model.into_validated_candidate()
     }
 
     fn metric(
@@ -748,6 +525,19 @@ where
                         })?,
                 )?,
             ),
+            Self::ExtraTreesClassifier(_) => Self::ExtraTreesClassifier(ExtraTreesClassifier::fit(
+                x,
+                y,
+                settings
+                    .extra_trees_classifier_settings
+                    .clone()
+                    .ok_or_else(|| {
+                        Failed::because(
+                            FailedError::ParametersError,
+                            "Extra Trees classifier settings not provided",
+                        )
+                    })?,
+            )?),
             Self::LogisticRegression(_) => {
                 let lr_settings =
                     settings
@@ -859,6 +649,12 @@ where
         )
     }
 
+    /// Default Extra Trees classifier algorithm.
+    #[must_use]
+    pub fn default_extra_trees_classifier() -> Self {
+        Self::ExtraTreesClassifier(ExtraTreesClassifier::new())
+    }
+
     /// Default logistic regression classifier algorithm
     #[must_use]
     pub fn default_logistic_regression() -> Self {
@@ -922,12 +718,15 @@ where
         >>::fit(self, x, y, settings)
     }
 
-    /// Perform cross-validation for the algorithm.
+    /// Cross-validate the estimator and refit it on the supplied features.
+    ///
+    /// This method requires an empty preprocessing pipeline. For fold-local
+    /// preprocessing and predictions on raw features, use
+    /// [`crate::SupervisedModel::train_with_algorithm`].
     ///
     /// # Errors
     ///
-    /// Returns [`Failed`] if cross-validation fails.
-    #[allow(clippy::missing_errors_doc)]
+    /// Returns [`Failed`] if preprocessing is configured or cross-validation fails.
     pub fn cv(
         self,
         x: &InputArray,
@@ -970,6 +769,7 @@ where
             Self::DecisionTreeClassifier(model) => model.predict(x),
             Self::KNNClassifier(model) => model.predict(x),
             Self::RandomForestClassifier(model) => model.predict(x),
+            Self::ExtraTreesClassifier(model) => model.predict(x),
             Self::LogisticRegression(model) => model.predict(x),
             Self::SupportVectorClassifier(model) => {
                 let model = model
@@ -990,10 +790,84 @@ where
         }
     }
 
+    fn candidate_name(&self) -> String {
+        self.to_string()
+    }
+
+    fn parameter_key(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::DecisionTreeClassifier(_) => "decision_tree_classifier_settings",
+            Self::KNNClassifier(_) => "knn_classifier_settings",
+            Self::RandomForestClassifier(_) => "random_forest_classifier_settings",
+            Self::ExtraTreesClassifier(_) => "extra_trees_classifier_settings",
+            Self::LogisticRegression(_) => "logistic_regression_settings",
+            Self::SupportVectorClassifier(_) => "svc_settings",
+            Self::BernoulliNB(_) => "bernoulli_nb_settings",
+            Self::GaussianNB(_) => "gaussian_nb_settings",
+            Self::CategoricalNB(_) => "categorical_nb_settings",
+            Self::MultinomialNB(_) => "multinomial_nb_settings",
+        })
+    }
+
+    fn validation_splits(
+        y: &OutputArray,
+        settings: &SupervisedSettings,
+    ) -> Option<Vec<ValidationSplit>> {
+        settings.stratified.unwrap_or(true).then(|| {
+            stratified_splits(
+                y.iterator(0).copied(),
+                y.shape(),
+                settings.number_of_folds,
+                settings.shuffle,
+                settings.validation_seed,
+            )
+        })
+    }
+
+    fn class_labels(y: &OutputArray) -> Vec<OUTPUT> {
+        y.unique()
+    }
+
+    fn supports_probabilities(&self) -> bool {
+        matches!(
+            self,
+            Self::DecisionTreeClassifier(_)
+                | Self::KNNClassifier(_)
+                | Self::RandomForestClassifier(_)
+                | Self::ExtraTreesClassifier(_)
+        )
+    }
+
+    fn predict_probabilities(&self, x: &InputArray) -> Result<DenseMatrix<f64>, Failed> {
+        match self {
+            Self::DecisionTreeClassifier(model) => model.predict_proba(x),
+            Self::KNNClassifier(model) => DenseMatrix::from_2d_vec(&model.predict_proba(x)?),
+            Self::RandomForestClassifier(model) => model.predict_proba(x),
+            Self::ExtraTreesClassifier(model) => model.predict_proba(x),
+            _ => Err(Failed::predict(
+                "this estimator does not expose class probabilities",
+            )),
+        }
+    }
+
+    fn score_probabilities(
+        &self,
+        x: &InputArray,
+        y: &OutputArray,
+        classes: &[OUTPUT],
+        metric: Metric,
+    ) -> Result<f64, Failed> {
+        crate::metrics::score_probabilities(&self.predict_probabilities(x)?, y, classes, metric)
+    }
+
     fn cross_validation_metric(
         settings: &ClassificationSettings,
     ) -> Result<Option<fn(&OutputArray, &OutputArray) -> f64>, SettingsError> {
-        Self::metric(settings).map(Some)
+        if settings.supervised.sort_by.uses_probabilities() {
+            Ok(None)
+        } else {
+            Self::metric(settings).map(Some)
+        }
     }
 
     fn fit_for_cross_validation(
@@ -1029,6 +903,9 @@ where
         if settings.random_forest_classifier_settings.is_some() {
             algorithms.push(Self::default_random_forest_classifier());
         }
+        if settings.extra_trees_classifier_settings.is_some() {
+            algorithms.push(Self::default_extra_trees_classifier());
+        }
         if settings.logistic_regression_settings.is_some() {
             algorithms.push(Self::default_logistic_regression());
         }
@@ -1050,14 +927,38 @@ where
         algorithms
     }
 
+    fn validate_probability_labels(
+        encoded: &serde_json::Value,
+        classes: Option<&serde_json::Value>,
+    ) -> Result<(), String> {
+        let tag = encoded["algorithm"].as_str();
+        if matches!(
+            tag,
+            Some(
+                "decision_tree_classifier"
+                    | "k_n_n_classifier"
+                    | "random_forest_classifier"
+                    | "extra_trees_classifier"
+            )
+        ) && classes != encoded["model"].get("classes")
+        {
+            return Err(
+                "probability labels differ from the fitted classifier's classes".to_string(),
+            );
+        }
+        Ok(())
+    }
+
     fn validate_persisted(encoded: &serde_json::Value) -> Result<(), String> {
         let kind = required_field(encoded, "algorithm", "classifier")?
             .as_str()
             .ok_or_else(|| "classifier tag must be a string".to_string())?;
         let model = required_field(encoded, "model", "classifier")?;
         let fields: &[&str] = match kind {
-            "decision_tree_classifier" => &["nodes", "classes"],
-            "random_forest_classifier" => &["trees", "classes"],
+            "decision_tree_classifier" => &["tree_classifier", "classes"],
+            "random_forest_classifier" | "extra_trees_classifier" => {
+                &["forest_classifier", "classes"]
+            }
             "k_n_n_classifier" => &["classes", "y", "knn_algorithm", "weight", "k"],
             "logistic_regression" => &["coefficients", "intercept", "classes"],
             "support_vector_classifier" => &["classes", "kernel", "pairs"],
@@ -1100,6 +1001,8 @@ where
             || matches!(self, Self::KNNClassifier(_)) && matches!(other, Self::KNNClassifier(_))
             || matches!(self, Self::RandomForestClassifier(_))
                 && matches!(other, Self::RandomForestClassifier(_))
+            || matches!(self, Self::ExtraTreesClassifier(_))
+                && matches!(other, Self::ExtraTreesClassifier(_))
             || matches!(self, Self::LogisticRegression(_))
                 && matches!(other, Self::LogisticRegression(_))
             || matches!(self, Self::SupportVectorClassifier(_))
@@ -1154,6 +1057,7 @@ where
             Self::KNNClassifier(_) => write!(f, "KNN Classifier"),
             Self::RandomForestClassifier(_) => write!(f, "Random Forest Classifier"),
             Self::LogisticRegression(_) => write!(f, "Logistic Regression"),
+            Self::ExtraTreesClassifier(_) => write!(f, "Extra Trees Classifier"),
             Self::SupportVectorClassifier(_) => write!(f, "Support Vector Classifier"),
             Self::BernoulliNB(_) => write!(f, "Bernoulli NB"),
             Self::GaussianNB(_) => write!(f, "Gaussian NB"),

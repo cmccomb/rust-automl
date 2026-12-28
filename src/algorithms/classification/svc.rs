@@ -15,7 +15,7 @@ use smartcore::svm::{
 use crate::settings::SVCParameters;
 use crate::utils::kernels::validate_persisted_kernel;
 
-// Projection of the fitted fields emitted by SmartCore 0.4.10's binary SVC.
+// Projection of the fitted fields emitted by SmartCore 0.9.1's binary SVC.
 #[derive(Deserialize, Serialize)]
 struct BinaryDecision<I> {
     instances: Vec<Vec<I>>,
@@ -107,7 +107,7 @@ where
             let pair_x = x.take(&indices, 0);
             let pair_y = Y::from_vec_slice(&binary);
             let model = SmartCoreSVC::fit(&pair_x, &pair_y, &parameters)?;
-            // SAFETY: SmartCore 0.4.10's fitted SVC owns its support vectors,
+            // SAFETY: SmartCore 0.9.1's fitted SVC owns its support vectors,
             // weights, bias and labels. Its only stored reference is to the
             // boxed parameters, which are dropped after all of these models.
             pairs.push(unsafe {

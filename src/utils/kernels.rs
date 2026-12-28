@@ -15,7 +15,7 @@ pub struct SmartcoreKernel {
 }
 
 /// Kernel options for use with support vector machines
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum Kernel {
     /// Linear Kernel
     Linear,

@@ -81,6 +81,8 @@ pub use smartcore::neighbors::KNNWeightFunction;
 
 /// Search algorithms for k-nearest neighbor (KNN) regression (re-export from [Smartcore](https://docs.rs/smartcore/))
 pub use smartcore::algorithm::neighbour::KNNAlgorithmName;
+/// Parameters for the Extra Trees classifier.
+pub use smartcore::ensemble::extra_trees_classifier::ExtraTreesClassifierParameters;
 /// Parameters for extra trees regression (re-export from [Smartcore](https://docs.rs/smartcore/))
 pub use smartcore::ensemble::extra_trees_regressor::ExtraTreesRegressorParameters;
 /// Parameters for random forest regression (re-export from [Smartcore](https://docs.rs/smartcore/))
@@ -188,8 +190,27 @@ pub enum Metric {
     MeanSquaredError,
     /// Sort by classification accuracy
     Accuracy,
+    /// Mean recall over the classes present in the evaluation data.
+    BalancedAccuracy,
+    /// Mean negative log probability assigned to the true class.
+    LogLoss,
+    /// Binary area under the ROC curve, with the larger label treated as positive.
+    RocAuc,
     /// Sort by none
     None,
+}
+
+impl Metric {
+    pub(crate) const fn uses_probabilities(self) -> bool {
+        matches!(self, Self::LogLoss | Self::RocAuc)
+    }
+
+    pub(crate) const fn higher_is_better(self) -> bool {
+        matches!(
+            self,
+            Self::RSquared | Self::Accuracy | Self::BalancedAccuracy | Self::RocAuc
+        )
+    }
 }
 
 impl Display for Metric {
@@ -199,13 +220,16 @@ impl Display for Metric {
             Self::MeanAbsoluteError => write!(f, "MAE"),
             Self::MeanSquaredError => write!(f, "MSE"),
             Self::Accuracy => write!(f, "Accuracy"),
+            Self::BalancedAccuracy => write!(f, "Balanced accuracy"),
+            Self::LogLoss => write!(f, "Log loss"),
+            Self::RocAuc => write!(f, "ROC AUC"),
             Self::None => write!(f, "None"),
         }
     }
 }
 
 /// Final model approach
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum FinalAlgorithm {
     /// Do not train a final model
     None,

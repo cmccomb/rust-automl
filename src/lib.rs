@@ -27,8 +27,9 @@ pub use algorithms::{ClassificationAlgorithm, ClusteringAlgorithm, RegressionAlg
 /// Model definitions and implementations.
 pub mod model;
 pub use model::{
-    ClassificationModel, ClusteringModel, ModelError, ModelResult, PersistenceError,
-    PersistenceResult, RegressionModel, SupervisedModel,
+    CandidateStatus, ClassProbabilities, ClassificationModel, ClusteringModel, FoldScore,
+    Leaderboard, LeaderboardEntry, ModelError, ModelResult, PersistenceError, PersistenceResult,
+    RegressionModel, SupervisedModel, ValidationSplit,
 };
 
 pub use smartcore::linalg::basic::matrix::DenseMatrix;
