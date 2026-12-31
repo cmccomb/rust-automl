@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1
 
 - Keep fresh Edition 2021 and 2024 projects compatible with Rust 1.89 by
   constraining SmartCore's `ordered-float` dependency to the 5.4 series.

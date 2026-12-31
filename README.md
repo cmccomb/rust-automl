@@ -12,7 +12,7 @@ Train, compare, and predict with machine-learning models in Rust, using
 Requires Rust 1.89 or later.
 
 ```toml
-automl = "0.5.0"
+automl = "0.5.1"
 ```
 
 ## Quickstart
