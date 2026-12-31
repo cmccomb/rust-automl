@@ -103,3 +103,34 @@ jobs:
         run: |
           rustup toolchain install 1.89.0 --profile minimal
           cargo +1.89.0 test --locked --manifest-path target/package/automl-*/Cargo.toml
+      - name: Check fresh Edition 2021 and 2024 consumers on Rust 1.89
+        run: |
+          package_dir="$(realpath target/package/automl-*/)"
+          consumer_root="$(mktemp -d)"
+          trap 'rm -rf "$consumer_root"' EXIT
+          export CARGO_TARGET_DIR="$consumer_root/target"
+
+          # Each standalone consumer resolves its own lockfile.
+          for edition in 2021 2024; do
+            consumer="$consumer_root/$edition"
+            mkdir -p "$consumer/src"
+            cat > "$consumer/Cargo.toml" <<EOF
+          [package]
+          name = "automl-consumer-$edition"
+          version = "0.0.0"
+          edition = "$edition"
+          rust-version = "1.89"
+
+          [dependencies]
+          automl = { path = "$package_dir" }
+          EOF
+            cat > "$consumer/src/main.rs" <<'EOF'
+          use automl::{DenseMatrix, RegressionSettings};
+
+          fn main() {
+              let _: RegressionSettings<f64, f64, DenseMatrix<f64>, Vec<f64>> =
+                  RegressionSettings::default();
+          }
+          EOF
+            (cd "$consumer" && cargo +1.89.0 check)
+          done
