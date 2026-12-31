@@ -36,6 +36,21 @@ fn errors_on_non_numeric() {
 }
 
 #[test]
+fn errors_when_record_disagrees_with_header_width() {
+    let err = load_labeled_csv("tests/fixtures/header_width_mismatch.csv", 1).unwrap_err();
+    match err {
+        CsvError::Shape(message) => {
+            assert!(message.contains("row 1"), "unexpected message: {message}");
+            assert!(
+                message.contains("expected 3 columns but found 2"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected shape error, got {other}"),
+    }
+}
+
+#[test]
 fn errors_on_inconsistent_rows() {
     let err = load_labeled_csv("tests/fixtures/inconsistent_labeled.csv", 2).unwrap_err();
     match err {
