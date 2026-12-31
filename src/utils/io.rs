@@ -138,8 +138,7 @@ pub fn load_labeled_csv<P: AsRef<Path>>(
 
     for (row_idx, result) in reader.records().enumerate() {
         let record = result.map_err(|e| CsvError::Parse(Box::new(e)))?;
-        let (row, target) = parse_labeled_row(&record, row_idx, target_col)?;
-        ensure_record_width(&record, row_idx, header_width)?;
+        let (row, target) = parse_labeled_row(&record, row_idx, target_col, header_width)?;
         targets.push(target);
         features.push(row);
     }
@@ -179,6 +178,7 @@ fn parse_labeled_row(
     record: &StringRecord,
     row_idx: usize,
     target_col: usize,
+    header_width: usize,
 ) -> Result<(Vec<f64>, f64), CsvError> {
     if record.len() <= target_col {
         return Err(CsvError::Shape(format!(
@@ -188,6 +188,8 @@ fn parse_labeled_row(
             record.len()
         )));
     }
+
+    ensure_record_width(record, row_idx, header_width)?;
 
     if record.len() <= 1 {
         return Err(CsvError::Shape(format!(
