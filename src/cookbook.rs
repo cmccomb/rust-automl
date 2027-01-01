@@ -43,5 +43,15 @@
 #![doc = include_str!("../examples/diabetes_regression.rs")]
 //! ```
 
+//! ## Classification Probability Persistence
 //!
+//! Fit a decision tree with two nonconsecutive class labels, save the
+//! probability-capable estimator, and reload it to run inference on raw
+//! features. The example checks that the probability columns, column labels,
+//! and predictions match after loading; read the labels from
+//! [`ClassProbabilities::classes`](crate::ClassProbabilities::classes).
+//! ```rust,ignore
+#![doc = include_str!("../examples/classification_persistence.rs")]
+//! ```
+
 #![doc = include_str!("../docs/preprocessing.md")]

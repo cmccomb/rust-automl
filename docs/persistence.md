@@ -15,7 +15,12 @@ again. To train again, construct a model with raw features and targets.
 
 Use `train_with_algorithm` to evaluate and fit a specific configured estimator
 for export. The `diabetes_regression` example runs a model comparison and
-demonstrates regression save and load.
+demonstrates regression save and load. The
+[`classification_persistence` example](../examples/classification_persistence.rs)
+fits a decision tree with nonconsecutive labels, saves and reloads it, and checks
+that raw-feature predictions, probability columns, and column labels match. Read
+the probability column labels from `predict_proba(..).classes`
+(`ClassProbabilities::classes`); they are listed in ascending label order.
 
 - **Regression** covers linear, ridge, lasso, elastic net, decision trees,
   random forests, extra trees, KNN, support vector regression, and XGBoost.
