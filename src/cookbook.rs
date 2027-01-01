@@ -14,6 +14,16 @@
 #![doc = include_str!("../examples/maximal_regression.rs")]
 //! ```
 //!
+//! ## Minimal Clustering
+//!
+//! Trains a clustering comparison, reads the fitted cluster labels with
+//! `training_assignments`, and predicts labels for new points with an explicit
+//! algorithm. Cluster labels identify groups, and agglomerative prediction
+//! clusters each supplied batch independently.
+//! ```rust,ignore
+#![doc = include_str!("../examples/minimal_clustering.rs")]
+//! ```
+//!
 //! ## Wisconsin Breast Cancer Classification
 //!
 //! Demonstrates loading data from `data/breast_cancer.csv`, standardizing every
