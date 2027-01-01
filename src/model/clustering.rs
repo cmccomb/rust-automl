@@ -200,13 +200,17 @@ where
 
     /// Evaluate the fitted assignments against labels in the original training row order.
     ///
+    /// Returns immediately if the model has not been trained.
+    ///
     /// # Panics
     ///
-    /// Panics if the model is untrained or the number of labels differs from
-    /// the fitted assignment count. Use [`Self::try_evaluate`] to handle errors.
+    /// Panics if the number of labels differs from the fitted assignment count.
+    /// Use [`Self::try_evaluate`] to check for an untrained model or a count mismatch.
     pub fn evaluate(&mut self, truth: &ClusterArray) {
-        self.try_evaluate(truth)
-            .expect("clustering evaluation failed");
+        match self.try_evaluate(truth) {
+            Ok(()) | Err(ModelError::NotTrained) => (),
+            Err(error) => panic!("clustering evaluation failed: {error}"),
+        }
     }
 
     /// Evaluate the fitted assignments against labels in the original training row order.

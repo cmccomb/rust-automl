@@ -211,6 +211,19 @@ fn try_evaluate_rejects_label_count_mismatch_without_replacing_scores() {
 }
 
 #[test]
+fn evaluate_without_training_leaves_model_unchanged() {
+    let mut model = ClusteringModel::new(
+        clustering_testing_data(),
+        ClusteringSettings::default().with_k(2),
+    );
+    let before = format!("{model}");
+
+    model.evaluate(&vec![1_u8, 1, 2, 2]);
+
+    assert_eq!(format!("{model}"), before);
+}
+
+#[test]
 fn try_evaluate_without_training_returns_error() {
     let x = clustering_testing_data();
     let mut model: ClusteringModel<f64, u8, DenseMatrix<f64>, Vec<u8>> =
