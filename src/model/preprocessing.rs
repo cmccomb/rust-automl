@@ -83,24 +83,26 @@ where
     /// Fit preprocessing state (if required) and return a transformed copy of the
     /// training matrix.
     ///
+    /// The pipeline is fitted into a fresh prospective state that replaces the
+    /// previously fitted steps only after every step succeeds. A successful call
+    /// always replaces the previous state; fitting an empty pipeline clears it.
+    ///
     /// # Errors
     ///
     /// Returns an error if any preprocessing step fails to fit or transform the
-    /// provided data.
+    /// provided data. On error the previously fitted state is left untouched and
+    /// remains available to [`Self::preprocess`].
     pub fn fit_transform(
         &mut self,
         x: InputArray,
         pipeline: &PreprocessingPipeline,
     ) -> Result<InputArray, SettingsError> {
-        self.trained_steps.clear();
-        if pipeline.is_empty() {
-            return Ok(x);
-        }
-
+        let mut fitted = Self::new();
         let mut data = x;
         for step in pipeline.steps() {
-            data = self.fit_step(data, step)?;
+            data = fitted.fit_step(data, step)?;
         }
+        self.trained_steps = fitted.trained_steps;
         Ok(data)
     }
 

@@ -137,6 +137,80 @@ fn column_filter_drops_unwanted_features() {
 }
 
 #[test]
+fn failed_refit_preserves_previous_fitted_state() {
+    let x = build_matrix(vec![vec![2.0], vec![4.0]]);
+    let min_max = PreprocessingPipeline::new().add_step(PreprocessingStep::Scale(ScaleParams {
+        strategy: ScaleStrategy::MinMax(MinMaxParams::default()),
+        selector: ColumnSelector::All,
+    }));
+    let mut preprocessor = Preprocessor::<f64, DenseMatrix<f64>>::new();
+    let fitted = preprocessor.fit_transform(x.clone(), &min_max).unwrap();
+    assert_eq!(*fitted.get((0, 0)), 0.0);
+    assert_eq!(*fitted.get((1, 0)), 1.0);
+
+    // Standardization succeeds, then scaling column index 1 fails on a
+    // single-column matrix. The failed refit must not install its partial state.
+    let failing_refit = PreprocessingPipeline::new()
+        .add_step(PreprocessingStep::Standardize(StandardizeParams::default()))
+        .add_step(PreprocessingStep::Scale(ScaleParams {
+            strategy: ScaleStrategy::MinMax(MinMaxParams::default()),
+            selector: ColumnSelector::Include(vec![1]),
+        }));
+    assert!(
+        preprocessor
+            .fit_transform(x.clone(), &failing_refit)
+            .is_err()
+    );
+
+    let reapplied = preprocessor.preprocess(x.clone()).unwrap();
+    assert_eq!(reapplied.shape(), (2, 1));
+    assert_eq!(*reapplied.get((0, 0)), 0.0);
+    assert_eq!(*reapplied.get((1, 0)), 1.0);
+
+    // The preserved state is still transactional on another failed refit.
+    assert!(
+        preprocessor
+            .fit_transform(x.clone(), &failing_refit)
+            .is_err()
+    );
+    let reapplied_again = preprocessor.preprocess(x).unwrap();
+    assert_eq!(*reapplied_again.get((0, 0)), 0.0);
+    assert_eq!(*reapplied_again.get((1, 0)), 1.0);
+}
+
+#[test]
+fn successful_refit_replaces_previous_pipeline() {
+    let x = build_matrix(vec![vec![2.0], vec![4.0]]);
+    let min_max = PreprocessingPipeline::new().add_step(PreprocessingStep::Scale(ScaleParams {
+        strategy: ScaleStrategy::MinMax(MinMaxParams::default()),
+        selector: ColumnSelector::All,
+    }));
+    let mut preprocessor = Preprocessor::<f64, DenseMatrix<f64>>::new();
+    preprocessor.fit_transform(x.clone(), &min_max).unwrap();
+
+    let standardize = PreprocessingPipeline::new()
+        .add_step(PreprocessingStep::Standardize(StandardizeParams::default()));
+    let transformed = preprocessor.fit_transform(x.clone(), &standardize).unwrap();
+    let expected = std::f64::consts::FRAC_1_SQRT_2;
+    assert!((*transformed.get((0, 0)) + expected).abs() < 1e-12);
+    assert!((*transformed.get((1, 0)) - expected).abs() < 1e-12);
+
+    let reapplied = preprocessor.preprocess(x.clone()).unwrap();
+    assert!((*reapplied.get((0, 0)) + expected).abs() < 1e-12);
+    assert!((*reapplied.get((1, 0)) - expected).abs() < 1e-12);
+
+    // A successful refit with an empty pipeline clears the previous state.
+    let cleared = preprocessor
+        .fit_transform(x.clone(), &PreprocessingPipeline::new())
+        .unwrap();
+    assert_eq!(*cleared.get((0, 0)), 2.0);
+    assert_eq!(*cleared.get((1, 0)), 4.0);
+    let unchanged = preprocessor.preprocess(x).unwrap();
+    assert_eq!(*unchanged.get((0, 0)), 2.0);
+    assert_eq!(*unchanged.get((1, 0)), 4.0);
+}
+
+#[test]
 fn pipelines_support_composed_steps() {
     let nan = f64::NAN;
     let x = build_matrix(vec![vec![nan, 10.0], vec![2.0, 20.0]]);

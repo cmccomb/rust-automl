@@ -28,7 +28,13 @@ let classification = ClassificationSettings::default().with_preprocessing(
 );
 ```
 
-Pipelines preserve the order of steps. During supervised cross-validation,
+Pipelines preserve the order of steps. A `Preprocessor::fit_transform` call fits
+the whole pipeline into a fresh state and installs it only after every step
+succeeds. If a refit fails, the previously fitted state is left untouched and
+`preprocess` keeps applying it; a successful refit replaces the previous state,
+and an empty pipeline clears it.
+
+During supervised cross-validation,
 each fold fits steps such as imputation, scaling, and PCA on that fold's
 training rows. Both its training and validation rows use those fitted
 transformations. Every candidate uses the same folds, including when shuffling.
