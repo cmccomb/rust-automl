@@ -168,6 +168,74 @@ fn clustering_model_display_clears_metrics_after_retraining() {
 }
 
 #[test]
+fn try_evaluate_scores_matching_labels() {
+    let x = clustering_testing_data();
+    let truth = vec![1_u8, 1, 2, 2];
+    let mut model: ClusteringModel<f64, u8, DenseMatrix<f64>, Vec<u8>> =
+        ClusteringModel::new(x.clone(), ClusteringSettings::default().with_k(2));
+    model.train();
+
+    model.try_evaluate(&truth).unwrap();
+
+    let output = format!("{model}");
+    assert!(output.contains("1.00"));
+}
+
+#[test]
+fn try_evaluate_rejects_label_count_mismatch_without_replacing_scores() {
+    let x = clustering_testing_data();
+    let truth = vec![1_u8, 1, 2, 2];
+    let mut model: ClusteringModel<f64, u8, DenseMatrix<f64>, Vec<u8>> =
+        ClusteringModel::new(x.clone(), ClusteringSettings::default().with_k(2));
+    model.train();
+    model.try_evaluate(&truth).unwrap();
+    let evaluated_output = format!("{model}");
+
+    let mismatch = vec![1_u8, 1, 2];
+    let err = model.try_evaluate(&mismatch).unwrap_err();
+
+    match err {
+        ModelError::Inference(message) => {
+            assert!(
+                message.contains("expected 4 labels"),
+                "unexpected message: {message}"
+            );
+            assert!(
+                message.contains("received 3"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected inference error, got {other}"),
+    }
+    assert_eq!(format!("{model}"), evaluated_output);
+}
+
+#[test]
+fn evaluate_without_training_leaves_model_unchanged() {
+    let mut model = ClusteringModel::new(
+        clustering_testing_data(),
+        ClusteringSettings::default().with_k(2),
+    );
+    let before = format!("{model}");
+
+    model.evaluate(&vec![1_u8, 1, 2, 2]);
+
+    assert_eq!(format!("{model}"), before);
+}
+
+#[test]
+fn try_evaluate_without_training_returns_error() {
+    let x = clustering_testing_data();
+    let mut model: ClusteringModel<f64, u8, DenseMatrix<f64>, Vec<u8>> =
+        ClusteringModel::new(x, ClusteringSettings::default().with_k(2));
+
+    let truth = vec![1_u8, 1, 2, 2];
+    let err = model.try_evaluate(&truth).unwrap_err();
+
+    assert!(matches!(err, ModelError::NotTrained));
+}
+
+#[test]
 fn predict_without_training_returns_error() {
     let x = clustering_testing_data();
     let model: ClusteringModel<f64, u8, automl::DenseMatrix<f64>, Vec<u8>> =

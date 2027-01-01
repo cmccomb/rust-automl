@@ -200,16 +200,77 @@ where
 
     /// Evaluate the fitted assignments against labels in the original training row order.
     ///
+    /// Returns immediately if the model has not been trained.
+    ///
     /// # Panics
     ///
     /// Panics if the number of labels differs from the fitted assignment count.
+    /// Use [`Self::try_evaluate`] to check for an untrained model or a count mismatch.
     pub fn evaluate(&mut self, truth: &ClusterArray) {
-        for trained in &mut self.trained_algorithms {
-            assert_eq!(truth.shape(), trained.assignments.shape());
+        match self.try_evaluate(truth) {
+            Ok(()) | Err(ModelError::NotTrained) => (),
+            Err(error) => panic!("clustering evaluation failed: {error}"),
+        }
+    }
+
+    /// Evaluate the fitted assignments against labels in the original training row order.
+    ///
+    /// The supplied labels are validated before any stored scores are replaced,
+    /// so a failed evaluation leaves earlier scores intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::NotTrained`] if the model is untrained, or
+    /// [`ModelError::Inference`] if the number of supplied labels differs from
+    /// the fitted assignment count.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use automl::{ClusteringModel, ClusteringSettings};
+    /// use automl::settings::ClusteringAlgorithmName::Agglomerative;
+    /// use automl::utils::load_csv_features;
+    ///
+    /// let x = load_csv_features("tests/fixtures/clustering_points.csv")?;
+    /// let mut model = ClusteringModel::new(
+    ///     x.clone(),
+    ///     ClusteringSettings::default()
+    ///         .with_k(2)
+    ///         .with_algorithm(Agglomerative),
+    /// );
+    /// model.try_train()?;
+    ///
+    /// let truth = vec![1_u8, 1, 2, 2];
+    /// match model.try_evaluate(&truth) {
+    ///     Ok(()) => println!("{model}"),
+    ///     Err(error) => eprintln!("evaluation failed: {error}"),
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn try_evaluate(&mut self, truth: &ClusterArray) -> ModelResult<()> {
+        if self.trained_algorithms.is_empty() {
+            return Err(ModelError::NotTrained);
+        }
+
+        let mut updated = Vec::with_capacity(self.trained_algorithms.len());
+        for trained in &self.trained_algorithms {
+            let expected = trained.assignments.shape();
+            let supplied = truth.shape();
+            if supplied != expected {
+                return Err(ModelError::Inference(format!(
+                    "expected {expected} labels, received {supplied}"
+                )));
+            }
             let mut scores = ClusterMetrics::<CLUSTER>::hcv_score();
             scores.compute(truth, &trained.assignments);
+            updated.push(scores);
+        }
+        for (trained, scores) in self.trained_algorithms.iter_mut().zip(updated) {
             trained.metrics = Some(scores);
         }
+        Ok(())
     }
 
     /// Save the fitted clustering comparison as a versioned JSON artifact.
