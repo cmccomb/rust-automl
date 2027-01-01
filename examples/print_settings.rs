@@ -1,9 +1,10 @@
 use automl::settings::{
     BernoulliNBParameters, CategoricalNBParameters, ClassificationSettings,
     ClusteringAlgorithmName, ClusteringSettings, DecisionTreeClassifierParameters,
-    DecisionTreeRegressorParameters, Distance, ElasticNetParameters, ExtraTreesRegressorParameters,
-    FinalAlgorithm, GaussianNBParameters, KNNAlgorithmName, KNNParameters, KNNWeightFunction,
-    Kernel, LassoParameters, LinearRegressionParameters, LinearRegressionSolverName,
+    DecisionTreeRegressorParameters, Distance, ElasticNetParameters,
+    ExtraTreesClassifierParameters, ExtraTreesRegressorParameters, FinalAlgorithm,
+    GaussianNBParameters, KNNAlgorithmName, KNNParameters, KNNWeightFunction, Kernel,
+    LassoParameters, LinearRegressionParameters, LinearRegressionSolverName,
     LogisticRegressionParameters, Metric, MultinomialNBParameters, Objective,
     PreprocessingPipeline, PreprocessingStep, RandomForestClassifierParameters,
     RandomForestRegressorParameters, RegressionSettings, RidgeRegressionParameters,
@@ -133,6 +134,17 @@ fn build_classification_settings() -> ClassificationSettings {
                 .with_min_samples_leaf(6)
                 .with_n_trees(200)
                 .with_min_samples_split(12),
+        )
+        .with_extra_trees_classifier_settings(
+            ExtraTreesClassifierParameters::default()
+                .with_m(20)
+                .with_max_depth(9)
+                .with_min_samples_leaf(8)
+                .with_min_samples_split(12)
+                .with_n_trees(125)
+                .with_bootstrap(true)
+                .with_oob_score(true)
+                .with_seed(7),
         )
         .with_logistic_regression_settings(
             LogisticRegressionParameters::default().with_alpha(0.1_f64),
