@@ -59,6 +59,50 @@ mirror popular `AutoML` defaults:
 Each state stores the fitted statistics (e.g., medians, category mappings) so
 that the same transformation can be applied consistently during inference.
 
+### Imputing missing values from CSV
+
+Represent missing feature values in a CSV with the literal `NaN`. The CSV
+loaders parse `NaN` as a missing `f64` value, while a blank cell causes a parse
+error, so normalize blank cells before loading. Imputation applies to feature
+columns, not targets, and each selected feature must have at least one observed
+value in every training fold so its statistic can be fitted.
+
+```rust
+use automl::settings::{
+    ColumnSelector, ImputeParams, ImputeStrategy, PreprocessingPipeline, PreprocessingStep,
+    RegressionSettings,
+};
+use automl::utils::load_labeled_csv;
+use automl::{DenseMatrix, RegressionAlgorithm, RegressionModel};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The fixture has a header row with two features and a finite target.
+    // Row 2 has a missing feature_b (`NaN`) and row 3 has a missing feature_a.
+    let (features, targets) = load_labeled_csv("tests/fixtures/imputation_sample.csv", 2)?;
+
+    let settings = RegressionSettings::default()
+        .with_number_of_folds(2)
+        .only(&RegressionAlgorithm::default_linear())
+        .with_preprocessing(PreprocessingPipeline::new().add_step(
+            PreprocessingStep::Impute(ImputeParams {
+                strategy: ImputeStrategy::Median,
+                selector: ColumnSelector::All,
+            }),
+        ));
+
+    let mut model = RegressionModel::new(features, targets, settings);
+    model.train()?;
+
+    // Prediction accepts raw rows with missing features; the fitted imputer
+    // fills them before the linear model scores the row.
+    let raw_row = DenseMatrix::from_2d_array(&[&[f64::NAN, 6.0]])?;
+    let prediction = model.predict(raw_row)?;
+    assert!(prediction[0].is_finite());
+
+    Ok(())
+}
+```
+
 ### Example: AutoGluon-style defaults
 
 ```rust, no_run
