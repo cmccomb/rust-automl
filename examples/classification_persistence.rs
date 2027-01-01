@@ -19,21 +19,30 @@ use std::path::PathBuf;
 use automl::settings::ClassificationSettings;
 use automl::{ClassificationAlgorithm, ClassificationModel, DenseMatrix};
 
-/// Temporary model file that is removed when the example exits.
-struct TempModelFile(PathBuf);
+/// Directory created for this run and removed when the example exits.
+struct TempModelDir(PathBuf);
 
-impl TempModelFile {
-    fn new() -> Self {
-        Self(std::env::temp_dir().join(format!(
-            "automl-classification-persistence-{}.json",
+impl TempModelDir {
+    fn new() -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!(
+            "automl-classification-persistence-{}",
             std::process::id()
-        )))
+        ));
+        // Take ownership only after creating a fresh directory.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir(&path)?;
+        Ok(Self(path))
     }
 }
 
-impl Drop for TempModelFile {
+impl Drop for TempModelDir {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -64,10 +73,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         expected_probabilities.probabilities
     );
 
-    let artifact = TempModelFile::new();
-    model.save(&artifact.0)?;
+    let directory = TempModelDir::new()?;
+    let artifact = directory.0.join("model.json");
+    model.save(&artifact)?;
     let loaded: ClassificationModel<f64, u32, DenseMatrix<f64>, Vec<u32>> =
-        ClassificationModel::load(&artifact.0)?;
+        ClassificationModel::load(&artifact)?;
 
     // Inference on raw features uses the reloaded estimator and preprocessing.
     let loaded_predictions = loaded.predict(inference.clone())?;
