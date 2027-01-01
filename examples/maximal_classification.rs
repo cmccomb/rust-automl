@@ -8,7 +8,8 @@
 //!
 //! Supply non-negative integer count features and call
 //! `with_multinomial_nb_settings` to include the Multinomial Naive Bayes
-//! classifier in the comparison.
+//! classifier in the comparison. The Extra Trees classifier is opt-in as well:
+//! call `with_extra_trees_classifier_settings` to add it to the comparison.
 //!
 //! Run with:
 //!
@@ -21,8 +22,8 @@ mod classification_data;
 
 use automl::settings::ClassificationSettings;
 use automl::settings::{
-    DecisionTreeClassifierParameters, Distance, FinalAlgorithm, KNNAlgorithmName, KNNParameters,
-    KNNWeightFunction,
+    DecisionTreeClassifierParameters, Distance, ExtraTreesClassifierParameters, FinalAlgorithm,
+    KNNAlgorithmName, KNNParameters, KNNWeightFunction,
 };
 use automl::{ClassificationModel, DenseMatrix};
 use classification_data::classification_testing_data;
@@ -49,6 +50,17 @@ fn main() {
                 .with_min_samples_split(2)
                 .with_max_depth(15)
                 .with_min_samples_leaf(1),
+        )
+        // Extra Trees is disabled by default, so opt in explicitly with a small
+        // tree count for this example dataset.
+        .with_extra_trees_classifier_settings(
+            ExtraTreesClassifierParameters::default()
+                .with_m(1)
+                .with_max_depth(4)
+                .with_min_samples_leaf(1)
+                .with_min_samples_split(2)
+                .with_n_trees(10)
+                .with_seed(42),
         );
 
     // Load a dataset and add it to the classifier along with the customized settings
