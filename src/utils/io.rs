@@ -15,7 +15,7 @@ pub enum CsvError {
     Io(std::io::Error),
     /// Failure while parsing numeric values or CSV records.
     Parse(Box<dyn Error + Send + Sync>),
-    /// Mismatched row lengths when constructing the feature matrix.
+    /// Mismatched record lengths relative to the CSV header or while constructing the feature matrix.
     Shape(String),
 }
 
@@ -47,6 +47,10 @@ impl Error for CsvError {
 ///
 /// # Errors
 ///
+/// The first row is treated as a header, and every data record must have the same
+/// number of columns as the header. A record that disagrees with the header width
+/// returns `CsvError::Shape` with the data row number and both widths.
+///
 /// Returns an error if the file cannot be read, a value fails to parse into
 /// `f64`, or the rows have inconsistent lengths.
 /// Row numbers mentioned in error messages are one-based and refer to data rows,
@@ -69,13 +73,16 @@ impl Error for CsvError {
 /// ```
 pub fn load_csv_features<P: AsRef<Path>>(path: P) -> Result<DenseMatrix<f64>, CsvError> {
     let mut reader = build_csv_reader(path.as_ref())?;
+    let header_width = reader
+        .headers()
+        .map_err(|e| CsvError::Parse(Box::new(e)))?
+        .len();
     let mut features: Vec<Vec<f64>> = Vec::new();
-    let mut expected_width: Option<usize> = None;
 
     for (row_idx, result) in reader.records().enumerate() {
         let record = result.map_err(|e| CsvError::Parse(Box::new(e)))?;
+        ensure_record_width(&record, row_idx, header_width)?;
         let row = parse_feature_row(&record, row_idx)?;
-        ensure_consistent_width(&row, row_idx, &mut expected_width)?;
         features.push(row);
     }
 
@@ -95,6 +102,10 @@ pub fn load_csv_features<P: AsRef<Path>>(path: P) -> Result<DenseMatrix<f64>, Cs
 /// * `target_col` - Zero-based index of the target column.
 ///
 /// # Errors
+///
+/// The first row is treated as a header, and every data record must have the same
+/// number of columns as the header. A record that disagrees with the header width
+/// returns `CsvError::Shape` with the data row number and both widths.
 ///
 /// Returns an error if the file cannot be read, a value fails to parse into
 /// `f64`, or the rows have inconsistent lengths.
@@ -118,14 +129,16 @@ pub fn load_labeled_csv<P: AsRef<Path>>(
     target_col: usize,
 ) -> Result<(DenseMatrix<f64>, Vec<f64>), CsvError> {
     let mut reader = build_csv_reader(path.as_ref())?;
+    let header_width = reader
+        .headers()
+        .map_err(|e| CsvError::Parse(Box::new(e)))?
+        .len();
     let mut features: Vec<Vec<f64>> = Vec::new();
     let mut targets: Vec<f64> = Vec::new();
-    let mut expected_width: Option<usize> = None;
 
     for (row_idx, result) in reader.records().enumerate() {
         let record = result.map_err(|e| CsvError::Parse(Box::new(e)))?;
-        let (row, target) = parse_labeled_row(&record, row_idx, target_col)?;
-        ensure_consistent_width(&row, row_idx, &mut expected_width)?;
+        let (row, target) = parse_labeled_row(&record, row_idx, target_col, header_width)?;
         targets.push(target);
         features.push(row);
     }
@@ -165,6 +178,7 @@ fn parse_labeled_row(
     record: &StringRecord,
     row_idx: usize,
     target_col: usize,
+    header_width: usize,
 ) -> Result<(Vec<f64>, f64), CsvError> {
     if record.len() <= target_col {
         return Err(CsvError::Shape(format!(
@@ -174,6 +188,8 @@ fn parse_labeled_row(
             record.len()
         )));
     }
+
+    ensure_record_width(record, row_idx, header_width)?;
 
     if record.len() <= 1 {
         return Err(CsvError::Shape(format!(
@@ -214,31 +230,28 @@ fn parse_numeric_field(value: &str, row_idx: usize, col_idx: usize) -> Result<f6
     })
 }
 
-fn ensure_consistent_width(
-    row: &[f64],
+fn ensure_record_width(
+    record: &StringRecord,
     row_idx: usize,
-    expected_width: &mut Option<usize>,
+    header_width: usize,
 ) -> Result<(), CsvError> {
-    if row.is_empty() {
+    if record.is_empty() {
         return Err(CsvError::Shape(format!(
             "row {}: expected at least one column",
             row_idx + 1
         )));
     }
 
-    match expected_width {
-        Some(width) if row.len() != *width => Err(CsvError::Shape(format!(
+    if record.len() != header_width {
+        return Err(CsvError::Shape(format!(
             "row {}: expected {} columns but found {}",
             row_idx + 1,
-            width,
-            row.len()
-        ))),
-        Some(_) => Ok(()),
-        None => {
-            *expected_width = Some(row.len());
-            Ok(())
-        }
+            header_width,
+            record.len()
+        )));
     }
+
+    Ok(())
 }
 
 #[derive(Debug)]
